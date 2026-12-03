@@ -1,6 +1,6 @@
 {
     "name": "vozeb-pro-workspace",
-    "version": "0.0.7",
+    "version": "0.1.1",
     "private": true,
     "packageManager": "pnpm@11.9.0",
     "scripts": {
