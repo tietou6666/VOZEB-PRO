@@ -1,11 +1,12 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CREATIVE_UPLOAD_MAX_BYTES } from "@/lib/creative-upload";
-import { agentTextContent, resolveTextMessageImages, textWithImages } from "./agent-text-input";
+import { agentTextContent, resolveTextMessageImages, signAgentPlanImageUrls, textWithImages } from "./agent-text-input";
 import type { LocalMediaRegistration } from "./local-media-registry";
+import { verifyGenerationAssetSignature, verifyReferenceAssetSignature } from "./reference-asset-access";
 
 const mocks = vi.hoisted(() => ({ root: "", registration: vi.fn(), signedUrl: vi.fn(), fetch: vi.fn() }));
 vi.mock("./data-dir", () => ({ getServerDataDir: () => mocks.root }));
@@ -123,5 +124,47 @@ describe("Agent actual image inputs", () => {
     });
     it("keeps local reads inside the registered media directory", async () => {
         await expect(agentTextContent("分析图片", ["/api/reference-assets/../../outside.png"], "user")).rejects.toThrow("参考图片地址无效");
+    });
+});
+
+describe("Agent planner image links", () => {
+    const internalOrigin = "http://127.0.0.1:3000";
+    const publicOrigin = "https://studio.example.com";
+
+    beforeEach(() => vi.stubEnv("VOZEB_PRO_REFERENCE_ASSET_SIGNING_KEY", "agent-reference-test-key"));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+        { scope: "reference", path: url, verify: verifyReferenceAssetSignature, storageProvider: "local" },
+        { scope: "generation", path: `/api/generation-log-assets/${key}`, verify: verifyGenerationAssetSignature, storageProvider: "object" },
+    ] as const)("signs the original $scope asset for anonymous upstream GETs", async ({ scope, path, verify, storageProvider }) => {
+        registration.scope = scope;
+        registration.storageProvider = storageProvider;
+        const payload = { input: [{ role: "user", content: [{ type: "input_image", image_url: `${internalOrigin}${path}?w=480&signature=old` }] }] };
+        const body = await signAgentPlanImageUrls(payload, "user", internalOrigin, publicOrigin);
+        const signed = new URL(JSON.parse(body!).input[0].content[0].image_url);
+        expect(signed.origin + signed.pathname).toBe(publicOrigin + path);
+        expect(signed.searchParams.has("w")).toBe(false);
+        const params = [signed.searchParams.get("purpose"), signed.searchParams.get("expires"), signed.searchParams.get("signature")] as const;
+        expect(verify(key, ...params, "user")).toBe(true);
+        expect(verify(key, ...params, "another-user")).toBe(false);
+        expect(verify(key, ...params, "user", Number(params[1]) * 1000)).toBe(false);
+        expect(mocks.fetch).not.toHaveBeenCalled();
+        expect(mocks.signedUrl).not.toHaveBeenCalled();
+    });
+
+    it.each(["foreign", "expired", "wrong scope", "non-image"])("rejects %s media before signing", async (reason) => {
+        if (reason === "foreign") registration.ownerUserId = "another-user";
+        if (reason === "expired") Object.assign(registration, { storageClass: "temporary", expiresAt: "2000-01-01T00:00:00Z" });
+        if (reason === "wrong scope") registration.scope = "generation";
+        if (reason === "non-image") registration.type = "video";
+        const payload = { messages: [{ role: "user", content: textWithImages("分析图片", [url]) }] };
+        await expect(signAgentPlanImageUrls(payload, "user", internalOrigin, publicOrigin)).rejects.toThrow("参考图片不存在、已过期或无权读取");
+    });
+
+    it("preserves public images and inline images already supplied as data", async () => {
+        const content = textWithImages("分析图片", ["https://elsewhere.example" + url, dataUrl]);
+        expect(await signAgentPlanImageUrls({ messages: [{ role: "user", content }] }, "user", internalOrigin, publicOrigin)).toBeUndefined();
+        expect(mocks.registration).not.toHaveBeenCalled();
     });
 });

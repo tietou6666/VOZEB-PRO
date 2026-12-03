@@ -47,7 +47,7 @@ export default defineConfig({
             url: `http://127.0.0.1:${protocolFixturePort}/health`,
             timeout: 30_000,
             reuseExistingServer: false,
-            env: { ...process.env, VOZEB_PRO_PROTOCOL_FIXTURE_PORT: String(protocolFixturePort) },
+            env: { ...process.env, VOZEB_PRO_PROTOCOL_FIXTURE_PORT: String(protocolFixturePort), VOZEB_PRO_PROTOCOL_FIXTURE_ASSET_ORIGIN: baseURL },
         },
         {
             command: "node scripts/payment-fixture-server.mjs",

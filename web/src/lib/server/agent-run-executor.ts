@@ -17,7 +17,8 @@ import { buildAgentRunPlannerAudit } from "@/lib/server/agent-run-audit";
 import { agentRequestDigest, buildAgentRequest, serializeAgentRequest } from "@/lib/server/agent-prompt-json";
 import { orderCreativeAssetsByIds } from "@/lib/creative-asset-references";
 import { withDirectAgentExecutionContext } from "./agent-run-direct-context";
-import { agentTextContent } from "./agent-text-input";
+import { AGENT_PLAN_REQUEST_SCOPE, agentTextContent, textWithImages } from "./agent-text-input";
+import { resolveTextProtocol } from "./text-protocol-resolver";
 
 const globalAgentExecutors = globalThis as typeof globalThis & { __vozebProAgentRunControllers?: Map<string, AbortController> };
 const controllers = (globalAgentExecutors.__vozebProAgentRunControllers ??= new Map<string, AbortController>());
@@ -100,27 +101,18 @@ export async function executeAgentRun(run: AgentRun, origin: string, cookie: str
         const plannerContext = buildAgentPlannerInput(claimed, conversationContext, referencedAssets, referenceSource, skillOptions, availableModels, settings);
         if (!(await updateAgentRunById(run.id, { plannerContext: plannerContext.summary }, { type: "skills.selected", data: { skills: skills.map((skill) => ({ id: skill.id, name: skill.name })) } }, ["running"], executionId))) return;
         const plannerRequest = buildAgentRequest(claimed, plannerContext.input);
-        const planningInput = [
-            {
-                role: "system",
-                content: agentPlannerSystemPrompt(claimed.surface, fallbackExample, settings.site.title),
-            },
-            {
-                role: "user",
-                content: await agentTextContent(
-                    serializeAgentRequest(plannerRequest),
-                    [
-                        ...referencedAssets.filter((asset) => asset.type === "image").flatMap((asset) => assetAccessUrl(asset) || []),
-                        ...(claimed.surface === "canvas"
-                            ? selectedCanvasReferenceNodes(claimed.snapshot)
-                                  .filter((node) => node.type === "image")
-                                  .map((node) => node.url)
-                            : []),
-                    ],
-                    claimed.userId,
-                ),
-            },
+        const planningPrompt = serializeAgentRequest(plannerRequest);
+        const planningImages = [
+            ...referencedAssets.filter((asset) => asset.type === "image").flatMap((asset) => assetAccessUrl(asset) || []),
+            ...(claimed.surface === "canvas"
+                ? selectedCanvasReferenceNodes(claimed.snapshot)
+                      .filter((node) => node.type === "image")
+                      .map((node) => node.url)
+                : []),
         ];
+        const systemMessage = { role: "system", content: agentPlannerSystemPrompt(claimed.surface, fallbackExample, settings.site.title) };
+        const urlContent = textWithImages(planningPrompt, [...new Set(planningImages)]);
+        let inlineContent: Awaited<ReturnType<typeof agentTextContent>> | undefined;
         if (
             !(await updateAgentRunById(
                 run.id,
@@ -141,18 +133,20 @@ export async function executeAgentRun(run: AgentRun, origin: string, cookie: str
         let latestPlanningError: unknown;
         for (const candidate of rankTextPlanningCandidates(candidates.map((candidate) => ({ ...candidate, channelId: candidate.channel.id })))) {
             try {
+                const { providerKind } = resolveTextProtocol({ model: candidate.upstreamModel, apiFormat: candidate.channel.apiFormat, advancedConfig: candidate.channel.advancedConfig, throughSystemProxy: true });
+                const content = providerKind === "chat" || providerKind === "responses" ? urlContent : (inlineContent ??= await agentTextContent(planningPrompt, planningImages, claimed.userId));
                 const planCall = await requestFunctionCall(
                     origin,
                     cookie,
                     candidate,
-                    planningInput,
+                    [systemMessage, { role: "user", content }],
                     agentPlanTool,
                     "create_agent_plan",
                     controller.signal,
                     run.userId,
                     model,
                     false,
-                    systemAiIdempotencyKey("agent-plan", run.userId, run.id, candidate.channel.id, candidate.upstreamModel),
+                    systemAiIdempotencyKey(AGENT_PLAN_REQUEST_SCOPE, run.userId, run.id, candidate.channel.id, candidate.upstreamModel),
                     true,
                     () =>
                         updateAgentRunById(run.id, { timings: { ...(claimed.timings || { requestAcceptedAt: claimed.createdAt }), plannerFirstByteAt: Date.now() } }, { type: "run.planning.model_connected" }, ["running"], executionId).then(

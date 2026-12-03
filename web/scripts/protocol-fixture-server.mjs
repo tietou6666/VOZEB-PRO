@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -46,7 +47,11 @@ export function createProtocolFixtureServer(options = {}) {
         try {
             const url = new URL(request.url || "/", `http://${request.headers.host || "127.0.0.1"}`);
             const body = await readRequestBody(request);
-            requests.push({ method: request.method || "GET", path: url.pathname, headers: request.headers, contentType: request.headers["content-type"] || "", body });
+            const entry = { method: request.method || "GET", path: url.pathname, headers: request.headers, contentType: request.headers["content-type"] || "", body, linkedImageDigests: [] };
+            requests.push(entry);
+            if (options.assetOrigin && entry.method === "POST" && entry.contentType.includes("application/json")) {
+                entry.linkedImageDigests = await readFixtureImageLinks(requestImages(jsonBody(body)), options.assetOrigin);
+            }
             await handleFixtureRequest({ request, response, url, body, tasks, requests, nextTaskId, options });
         } catch (error) {
             sendJson(response, 500, { error: { message: error instanceof Error ? error.message : "fixture failed" } });
@@ -74,6 +79,7 @@ async function handleFixtureRequest({ request, response, url, body, tasks, reque
                     imageInputCount: requestImages(jsonBody(item.body)).length,
                     imageUrlObjects: jsonBody(item.body)?.images,
                     inlineImageBytes: requestImages(jsonBody(item.body)).reduce((total, image) => total + (image.startsWith("data:") ? Buffer.byteLength(image.split(",", 2)[1], "base64") : 0), 0),
+                    linkedImageDigests: item.linkedImageDigests,
                 })),
             tasks: Array.from(tasks.entries()).map(([id, task]) => ({ id, ...task })),
         });
@@ -536,6 +542,19 @@ function requestImages(payload) {
     return messages.flatMap((message) => (Array.isArray(message.content) ? message.content : [])).flatMap((part) => (part.type === "image_url" ? [part.image_url.url] : part.type === "input_image" ? [part.image_url] : []));
 }
 
+async function readFixtureImageLinks(images, assetOrigin) {
+    const links = images.map((image) => URL.parse(image)).filter((url) => url?.origin === assetOrigin && /^\/api\/(?:reference-assets|generation-log-assets)\//.test(url.pathname));
+    return Promise.all(
+        links.map(async (url) => {
+            const response = await fetch(url, { redirect: "error" });
+            if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) throw new Error(`fixture could not read reference image (HTTP ${response.status})`);
+            return createHash("sha256")
+                .update(Buffer.from(await response.arrayBuffer()))
+                .digest("hex");
+        }),
+    );
+}
+
 function dramaSourceText(payload) {
     try {
         const value = JSON.parse(plannerRequestText(payload));
@@ -724,6 +743,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
     const port = Number(process.env.VOZEB_PRO_PROTOCOL_FIXTURE_PORT) || 4010;
     const host = process.env.VOZEB_PRO_PROTOCOL_FIXTURE_HOST || "127.0.0.1";
     const fixture = createProtocolFixtureServer({
+        assetOrigin: process.env.VOZEB_PRO_PROTOCOL_FIXTURE_ASSET_ORIGIN,
         imagePath: process.env.VOZEB_PRO_PROTOCOL_FIXTURE_IMAGE,
         videoPath: process.env.VOZEB_PRO_PROTOCOL_FIXTURE_VIDEO,
         responseDelayMs: process.env.VOZEB_PRO_PROTOCOL_FIXTURE_DELAY_MS,

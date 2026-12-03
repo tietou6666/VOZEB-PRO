@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import sharp from "sharp";
 
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 
-import { protocolFixtureState, resetProtocolFixture } from "./support";
+import { e2eSettingsPatch, protocolFixtureState, resetProtocolFixture } from "./support";
 
 type MediaType = "image" | "video";
 type MediaSize = { width: number; height: number; label: string };
@@ -949,7 +949,7 @@ async function expectNoHorizontalOverflow(page: Page) {
     expect(widths.body[1], JSON.stringify(widths)).toBeLessThanOrEqual(widths.body[0] + 1);
 }
 
-test("Agent sends uploaded image bytes to both planning and reverse-prompt text requests", async ({ page, request }, testInfo) => {
+test("Agent plans with a signed image URL and can reverse-engineer the same reference", async ({ page, request }, testInfo) => {
     await preparePage(page, testInfo);
     await resetProtocolFixture(request);
     const image = await sharp({ create: { width: 1280, height: 1024, channels: 3, background: "#3787be" } })
@@ -991,8 +991,66 @@ test("Agent sends uploaded image bytes to both planning and reverse-prompt text 
     const state = await protocolFixtureState(request);
     const textCalls = state.requests.filter((item) => item.method === "POST" && item.path.endsWith("/chat/completions"));
     expect(textCalls).toHaveLength(2);
-    expect(textCalls).toEqual([expect.objectContaining({ imageInputCount: 1, inlineImageBytes: image.length }), expect.objectContaining({ imageInputCount: 1, inlineImageBytes: image.length })]);
+    expect(textCalls).toMatchObject([
+        { imageInputCount: 1, inlineImageBytes: 0, linkedImageDigests: [createHash("sha256").update(image).digest("hex")] },
+        { imageInputCount: 1, inlineImageBytes: image.length, linkedImageDigests: [] },
+    ]);
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByText(/协议测试识图成功/).first()).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+});
+
+test("Agent Responses receives seven signed references whose inline body would exceed 32 MiB", async ({ page, request }, testInfo) => {
+    await preparePage(page, testInfo);
+    const { systemChannels } = e2eSettingsPatch();
+    const responsesConfig = { capability: "text", source: "manual", protocol: "compatible", apiFormat: "openai", createPath: "/responses" };
+    const responsesChannels = systemChannels.map((channel) => ({ ...channel, advancedConfig: { ...channel.advancedConfig, modelConfigs: { ...channel.advancedConfig.modelConfigs, "e2e-text": responsesConfig } } }));
+    const configured = await request.patch("/api/admin/settings", { data: { systemChannels: responsesChannels } });
+    expect(configured.ok(), await configured.text()).toBe(true);
+    try {
+        await resetProtocolFixture(request);
+        const files = await Promise.all(
+            Array.from({ length: 7 }, async (_, index) => ({
+                name: `large-reference-${index}.png`,
+                mimeType: "image/png",
+                buffer: await sharp({ create: { width: 1280, height: 960, channels: 3, background: { r: 40 * index, g: 135, b: 190 } } })
+                    .png({ compressionLevel: 0 })
+                    .toBuffer(),
+            })),
+        );
+        const proxyBodyLimit = 32 * 1024 * 1024;
+        expect(files.reduce((total, file) => total + Math.ceil(file.buffer.length / 3) * 4, 0)).toBeGreaterThan(proxyBodyLimit);
+
+        await page.goto("/create", { waitUntil: "domcontentloaded" });
+        await expect(page.locator(".creative-composer")).toHaveAttribute("data-ready", "true", { timeout: 45_000 });
+        await page.getByRole("button", { name: "当前创作类型：Agent 模式" }).click();
+        await page
+            .locator(".ant-popover")
+            .filter({ hasText: "创作类型" })
+            .last()
+            .getByRole("button", { name: /图片生成/ })
+            .click();
+        const chooser = page.waitForEvent("filechooser");
+        await page.getByRole("button", { name: "添加素材" }).click();
+        await (await chooser).setFiles(files);
+        await expect(page.getByRole("img", { name: /^large-reference-\d+\.png$/ })).toHaveCount(7);
+        await page.getByRole("textbox", { name: "输入你的创作想法、脚本或画面要求" }).fill("参考这七张图片生成一张主视觉");
+        const created = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/agent/runs");
+        await page.getByRole("button", { name: "发送" }).click();
+        const runResponse = await created;
+        expect(runResponse.ok(), await runResponse.text()).toBe(true);
+        expect(runResponse.request().postDataJSON().assetIds).toHaveLength(7);
+        const { id } = ((await runResponse.json()) as { data: { run: { id: string } } }).data.run;
+        await expect.poll(async () => ((await (await request.get(`/api/agent/runs/${id}`)).json()) as { data: { run: { status: string } } }).data.run.status, { timeout: 60_000 }).toBe("completed");
+        await expect(page.getByTestId("creative-media-result")).toBeVisible();
+
+        const { requests } = await protocolFixtureState(request);
+        const plans = requests.filter((item) => item.method === "POST" && item.path.endsWith("/responses") && item.imageInputCount);
+        expect(plans).toMatchObject([{ imageInputCount: 7, inlineImageBytes: 0, linkedImageDigests: files.map((file) => createHash("sha256").update(file.buffer).digest("hex")) }]);
+        expect(plans[0].bodyBytes).toBeLessThan(proxyBodyLimit);
+        await expectNoHorizontalOverflow(page);
+    } finally {
+        const restored = await request.patch("/api/admin/settings", { data: { systemChannels } });
+        expect(restored.ok(), await restored.text()).toBe(true);
+    }
 });

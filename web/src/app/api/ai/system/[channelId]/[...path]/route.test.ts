@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
     checkMediaProxyRateLimit: vi.fn(),
     consumeUserPoints: vi.fn(),
     getAuthSettings: vi.fn(),
+    getLocalMediaRegistration: vi.fn(),
     refundUserPoints: vi.fn(),
     safeUrl: vi.fn(),
     acquire: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock("@/lib/server/media-concurrency", () => ({ acquireMediaConcurrency: mock
 vi.mock("@/lib/server/safe-outbound-fetch", () => ({ fetchSafeOutbound: (url: string | URL, init?: RequestInit) => fetch(url, init) }));
 vi.mock("@/lib/server/generation-media-access", () => ({ authorizeGenerationMediaProxyRequest: mocks.mediaAccess }));
 vi.mock("@/lib/server/generation-task-authorization", () => ({ userOwnsGenerationUpstreamTask: mocks.taskAccess }));
+vi.mock("@/lib/server/local-media-registry", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/server/local-media-registry")>()), getLocalMediaRegistration: mocks.getLocalMediaRegistration }));
 vi.mock("@/lib/server/security", () => ({
     checkMediaProxyRateLimit: mocks.checkMediaProxyRateLimit,
     isSafeOutboundUrl: mocks.safeUrl,
@@ -182,6 +184,7 @@ describe("OpenAI Responses proxy", () => {
             systemChannels: [{ id: "channel-one", enabled: true, baseUrl: "https://api.openai.com/v1", apiKey: "secret", apiFormat: "openai", models: ["gpt-5"], advancedConfig: { protocol: "compatible", createPath: "/v1/responses" } }],
         });
     });
+    afterEach(() => vi.unstubAllEnvs());
 
     it("forwards /v1/responses without duplicating the /v1 base path", async () => {
         const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ id: "resp_1", output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }] }), { headers: { "content-type": "application/json" } }));
@@ -198,6 +201,36 @@ describe("OpenAI Responses proxy", () => {
         expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.openai.com/v1/responses");
         const upstreamBody = fetchMock.mock.calls[0]?.[1]?.body;
         expect(JSON.parse(new TextDecoder().decode(upstreamBody as ArrayBuffer))).toMatchObject({ model: "gpt-5", input: [{ role: "user", content: "hello" }] });
+    });
+
+    it("refreshes planner image signatures without changing the incoming billing fingerprint", async () => {
+        vi.stubEnv("NEXT_PUBLIC_SITE_URL", "https://studio.example.com");
+        vi.stubEnv("VOZEB_PRO_REFERENCE_ASSET_SIGNING_KEY", "agent-reference-test-key");
+        const storageKey = "permanent/planner.png";
+        const imageUrl = `/api/reference-assets/${storageKey}`;
+        mocks.getLocalMediaRegistration.mockResolvedValue({ storageKey, scope: "reference", ownerUserId: "user-one", type: "image", mimeType: "image/png", bytes: 1024, storageClass: "permanent" });
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ output_text: "OK" }));
+        const now = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+        const body = JSON.stringify({ model: "gpt-5", input: [{ role: "user", content: [{ type: "input_image", image_url: imageUrl }] }] });
+        const endpoint = "http://localhost/api/ai/system/channel-one/v1/responses";
+        const responsesContext = { params: Promise.resolve({ channelId: "channel-one", path: ["v1", "responses"] }) };
+        const signedHeaders = { "content-type": "application/json", ...systemAiBillingHeaders("writer", "agent-plan:fixture", "gpt-5") };
+
+        expect((await POST(new Request(endpoint, { method: "POST", headers: signedHeaders, body }), responsesContext)).status).toBe(200);
+        clock.mockReturnValue(now + 1000);
+        expect((await POST(new Request(endpoint, { method: "POST", headers: signedHeaders, body }), responsesContext)).status).toBe(200);
+
+        const sentUrls = fetchMock.mock.calls.map(([, init]) => new URL(JSON.parse(String(init?.body)).input[0].content[0].image_url));
+        expect(sentUrls.map((url) => url.origin + url.pathname)).toEqual([`https://studio.example.com${imageUrl}`, `https://studio.example.com${imageUrl}`]);
+        expect(sentUrls[0].searchParams.get("signature")).toBeTruthy();
+        expect(sentUrls[0].searchParams.get("signature")).not.toBe(sentUrls[1].searchParams.get("signature"));
+        expect(mocks.consumeUserPoints.mock.calls[0]).toEqual(mocks.consumeUserPoints.mock.calls[1]);
+
+        const forgedHeaders = { ...signedHeaders, "x-vozeb-pro-points-signature": "invalid" };
+        expect((await POST(new Request(endpoint, { method: "POST", headers: forgedHeaders, body }), responsesContext)).status).toBe(200);
+        expect(new TextDecoder().decode(fetchMock.mock.calls[2][1]?.body as ArrayBuffer)).toBe(body);
+        expect(mocks.getLocalMediaRegistration).toHaveBeenCalledTimes(2);
     });
 });
 

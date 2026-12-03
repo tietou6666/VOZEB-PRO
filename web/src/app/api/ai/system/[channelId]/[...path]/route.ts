@@ -24,6 +24,9 @@ import { authorizeGenerationMediaProxyRequest } from "@/lib/server/generation-me
 import { SYSTEM_PROXY_JSON_BODY_MAX_BYTES } from "@/lib/server/system-proxy-request-limits";
 import { userOwnsGenerationUpstreamTask } from "@/lib/server/generation-task-authorization";
 import { authorizeSystemAiProxyRequest } from "@/lib/server/system-ai-proxy-policy";
+import { AGENT_PLAN_REQUEST_SCOPE, signAgentPlanImageUrls } from "@/lib/server/agent-text-input";
+import { GenerationSubmissionSafeFailure } from "@/lib/server/generation-submission-error";
+import { resolvePublicRequestOrigin } from "@/lib/server/public-request-origin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -91,7 +94,8 @@ async function proxySystemRequest(request: Request, context: RouteContext) {
         if (error instanceof RequestBodyTooLargeError) return NextResponse.json({ error: error.message }, { status: error.status });
         throw error;
     }
-    const upstreamModel = readRequestModel(readRequestBody(contentType, requestBody.pointsPayload)) || request.headers.get(SYSTEM_AI_UPSTREAM_MODEL_HEADER)?.trim() || readPathModel(path);
+    const payload = readRequestBody(contentType, requestBody.pointsPayload);
+    const upstreamModel = readRequestModel(payload) || request.headers.get(SYSTEM_AI_UPSTREAM_MODEL_HEADER)?.trim() || readPathModel(path);
     const modelConfig = upstreamModel ? resolveChannelModelConfig(channel.advancedConfig, upstreamModel) : undefined;
     const apiFormat = modelConfig?.apiFormat || channel.apiFormat;
     const globalChannel = isGlobalAiOpcChannel(channel.advancedConfig);
@@ -122,7 +126,7 @@ async function proxySystemRequest(request: Request, context: RouteContext) {
         logicalModels: settings.logicalModels || [],
         apiFormat: globalPreset?.apiFormat || apiFormat,
         pointsUsageKind: pointsRequest?.usageKind,
-        upstreamTaskIdHint: readRequestTaskId(readRequestBody(contentType, requestBody.pointsPayload)),
+        upstreamTaskIdHint: readRequestTaskId(payload),
         paths: {
             create: [globalPreset?.createPath, modelConfig?.createPath, modelConfig?.editPath, modelConfig?.imageToVideoPath, channel.advancedConfig?.createPath, channel.advancedConfig?.editPath, channel.advancedConfig?.imageToVideoPath],
             query: [globalPreset?.queryPath, modelConfig?.queryPath, channel.advancedConfig?.queryPath],
@@ -150,7 +154,18 @@ async function proxySystemRequest(request: Request, context: RouteContext) {
     const authConfig = modelConfig?.protocol ? { ...channel.advancedConfig, protocol: modelConfig.protocol } : channel.advancedConfig;
     Object.entries(protocolAuthHeaders(channel.apiKey, authConfig, globalChannel ? "openai" : apiFormat)).forEach(([key, value]) => headers.set(key, value));
     const callType = `${access.capability}:${access.operation}:/${(globalAdaptation?.path || path).join("/")}`;
-    const businessRequestId = readVerifiedSystemAiBusinessRequestId(request.headers, access.logicalModelId, upstreamModel) || `direct:${randomUUID()}`;
+    const verifiedBusinessRequestId = readVerifiedSystemAiBusinessRequestId(request.headers, access.logicalModelId, upstreamModel);
+    const businessRequestId = verifiedBusinessRequestId || `direct:${randomUUID()}`;
+    let upstreamBody = globalAdaptation?.body || requestBody.body;
+    if (access.capability === "text" && access.operation === "create" && !globalAdaptation && verifiedBusinessRequestId?.startsWith(`${AGENT_PLAN_REQUEST_SCOPE}:`)) {
+        try {
+            // Sign only the outbound copy. Billing continues to fingerprint the stable incoming body.
+            upstreamBody = (await signAgentPlanImageUrls(payload, userId, new URL(request.url).origin, resolvePublicRequestOrigin(request))) ?? upstreamBody;
+        } catch (error) {
+            if (error instanceof GenerationSubmissionSafeFailure && error.status) return NextResponse.json({ error: error.message }, { status: error.status });
+            throw error;
+        }
+    }
     const pointsIdempotencyKey = pointsRequest ? systemAiPointsIdempotencyKey({ userId, businessRequestId, logicalModel: access.logicalModelId, channelId: channel.id, upstreamModel, callType }) : undefined;
     const requestFingerprint = pointsRequest
         ? systemAiRequestFingerprint({
@@ -189,7 +204,7 @@ async function proxySystemRequest(request: Request, context: RouteContext) {
         upstream = await fetchSafeOutbound(target, {
             method: request.method,
             headers,
-            body: globalAdaptation?.body || requestBody.body,
+            body: upstreamBody,
             cache: "no-store",
             redirect: "manual",
             signal: request.signal,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Agent] 修复 Chat 与 Responses 规划携带多张大图时请求被截断的问题，站内参考图改用短期签名链接。
+
 ## v0.1.1
 
 - [Canvas] 图片节点、Canvas Agent 与统一创作中的图片比例、画质思考强度和分辨率独立设置。
