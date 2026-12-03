@@ -3,7 +3,7 @@ import sharp from "sharp";
 
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 
-import { e2eSettingsPatch, protocolFixtureState, resetProtocolFixture } from "./support";
+import { E2E_ADMIN, e2eSettingsPatch, protocolFixtureState, resetProtocolFixture } from "./support";
 
 type MediaType = "image" | "video";
 type MediaSize = { width: number; height: number; label: string };
@@ -1052,5 +1052,71 @@ test("Agent Responses receives seven signed references whose inline body would e
     } finally {
         const restored = await request.patch("/api/admin/settings", { data: { systemChannels } });
         expect(restored.ok(), await restored.text()).toBe(true);
+    }
+});
+
+test("Agent stream fallback and in-place planning retry settle exactly one charge", async ({ page, request }, testInfo) => {
+    await preparePage(page, testInfo);
+    const { systemChannels, modelPointCosts } = e2eSettingsPatch();
+    const [channel] = systemChannels;
+    const responsesConfig = { capability: "text", source: "manual", protocol: "compatible", apiFormat: "openai", createPath: "/responses" };
+    const billingChannel = { ...channel, advancedConfig: { ...channel.advancedConfig, modelConfigs: { ...channel.advancedConfig.modelConfigs, "e2e-text": responsesConfig } } };
+    const username = `billing_${randomUUID().slice(0, 8)}`;
+    const password = E2E_ADMIN.password;
+    const user = await request.post("/api/admin/users", { data: { username, password, pointsBalance: 20 } });
+    expect(user.ok(), await user.text()).toBe(true);
+    const loggedIn = await page.request.post("/api/auth/login", { data: { username, password } });
+    expect(loggedIn.ok(), await loggedIn.text()).toBe(true);
+    const { settings } = await (await request.get("/api/admin/settings")).json();
+    const site = { title: settings.site.title };
+    const patch = async (data: Record<string, unknown>) => {
+        const response = await request.patch("/api/admin/settings", { data });
+        expect(response.ok(), await response.text()).toBe(true);
+    };
+    const points = async () => {
+        const response = await page.request.get("/api/points");
+        expect(response.ok(), await response.text()).toBe(true);
+        const { records } = (await response.json()) as { records: Array<{ id: string; model?: string; type: string; amount: number; sourceRecordId?: string; idempotencyKey?: string }> };
+        return records.filter((record) => record.model === "e2e-text");
+    };
+    const balance = async () => (await (await page.request.get("/api/auth/session")).json()).user.pointsBalance;
+    const prompt = "核对协议测试的 Agent 规划积分";
+
+    try {
+        await patch({ systemChannels: [{ ...billingChannel, apiKey: "e2e-agent-billing-reject" }], modelPointCosts: { ...modelPointCosts, "e2e-text": 3 } });
+        await page.goto("/create", { waitUntil: "domcontentloaded" });
+        await expect(page.locator(".creative-composer")).toHaveAttribute("data-ready", "true");
+        await page.getByRole("textbox", { name: "输入你的创作想法、脚本或画面要求" }).fill(prompt);
+        const created = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/agent/runs");
+        await page.getByRole("button", { name: "发送" }).click();
+        const submission = await created;
+        expect(submission.ok(), await submission.text()).toBe(true);
+        const { run } = (await submission.json()).data;
+        const retry = page.getByRole("button", { name: "直接重试本次创作" });
+        await expect(retry).toBeVisible();
+        expect(await balance()).toBe(20);
+        expect((await points()).map((record) => record.amount).sort()).toEqual([-3, -3, 3, 3]);
+
+        await patch({ systemChannels: [{ ...billingChannel, apiKey: "e2e-agent-billing-accept" }], site: { title: `${site.title} E2E` } });
+        const retried = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/agent/runs/${run.id}/retry`);
+        await retry.click();
+        expect(await (await retried).json()).toMatchObject({ code: 0, data: { run: { id: run.id, conversationId: run.conversationId } } });
+        await expect(page.getByText("协议测试规划已完成。", { exact: true })).toBeVisible();
+        await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
+        await expect(retry).toHaveCount(0);
+
+        const replay = await page.request.post("/api/agent/runs", { data: submission.request().postDataJSON() });
+        expect(await replay.json()).toMatchObject({ code: 0, data: { created: false, run: { id: run.id, status: "completed" } } });
+        const records = await points();
+        const charges = records.filter((record) => record.type === "consume");
+        const refunds = records.filter((record) => record.type === "refund");
+        expect(charges.map((record) => record.amount)).toEqual([-3, -3, -3, -3]);
+        expect(new Set(charges.map((record) => record.idempotencyKey)).size).toBe(4);
+        expect(refunds.map((record) => record.amount)).toEqual([3, 3, 3]);
+        expect(new Set(refunds.map((record) => record.sourceRecordId)).size).toBe(3);
+        expect(refunds.every((refund) => charges.some((charge) => charge.id === refund.sourceRecordId))).toBe(true);
+        expect(await balance()).toBe(17);
+    } finally {
+        await patch({ systemChannels, modelPointCosts, site });
     }
 });

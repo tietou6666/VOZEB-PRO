@@ -1,4 +1,5 @@
 import { after, NextResponse } from "next/server";
+import { nanoid } from "nanoid";
 import { readJsonBodyResult } from "@/lib/auth/request";
 import { getCurrentUser } from "@/lib/auth/session";
 import { getAuthSettings } from "@/lib/auth/store";
@@ -34,7 +35,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const limit = action === "resume" || action === "retry" ? (await getAuthSettings()).generationConcurrency.agent : 0;
     if (action === "cancel" && ["completed", "failed", "cancelled"].includes(run.status)) return NextResponse.json({ code: 409, data: null, msg: "当前任务无法取消" }, { status: 409 });
     if (action === "cancel") return cancelAgentRun(request, run);
-    if (action !== "resume") abortAgentRun(run.id);
     const mutate = async () => ({
         updated:
             action === "retry"
@@ -43,6 +43,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
                       {
                           status: "planning",
                           executionId: undefined,
+                          planningAttemptId: nanoid(),
                           tasks: [],
                           foundation: undefined,
                           projectHandoff: undefined,
@@ -63,6 +64,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (result === null) return NextResponse.json({ code: 429, data: null, msg: `当前最多同时运行 ${limit} 个 Agent 任务` }, { status: 429 });
     const { updated } = result;
     if (!updated) return NextResponse.json({ code: 409, data: null, msg: "Agent 状态已变化，请刷新后重试" }, { status: 409 });
+    if (action === "pause") abortAgentRun(run.id);
     const origin = resolveInternalOrigin(new URL(request.url).origin);
     const cookie = request.headers.get("cookie") || "";
     if (action === "resume" || action === "retry") {

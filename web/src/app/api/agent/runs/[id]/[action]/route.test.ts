@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+    abortAgentRun: vi.fn(),
     countActive: vi.fn(),
     runGenerationTaskRecoveryBatch: vi.fn(),
     scheduleGenerationTask: vi.fn(),
@@ -17,7 +18,7 @@ vi.mock("next/server", async (importOriginal) => {
 });
 vi.mock("@/lib/auth/session", () => ({ getCurrentUser: vi.fn(async () => ({ id: "user" })) }));
 vi.mock("@/lib/auth/store", () => ({ getAuthSettings: mocks.getAuthSettings }));
-vi.mock("@/lib/server/agent-run-executor", () => ({ abortAgentRun: vi.fn() }));
+vi.mock("@/lib/server/agent-run-executor", () => ({ abortAgentRun: mocks.abortAgentRun }));
 vi.mock("@/lib/server/agent-run-store", () => ({ getAgentRun: mocks.getAgentRun, setAgentRunStatus: mocks.setAgentRunStatus, updateAgentRunById: mocks.updateAgentRunById }));
 vi.mock("@/lib/server/generation-task-recovery-service", () => ({ runGenerationTaskRecoveryBatch: mocks.runGenerationTaskRecoveryBatch }));
 vi.mock("@/lib/server/generation-task-scheduler", () => ({ scheduleGenerationTask: mocks.scheduleGenerationTask }));
@@ -56,7 +57,8 @@ describe("Agent Run resume concurrency", () => {
         const response = await POST(new Request("http://localhost/api/agent/runs/run/retry", { method: "POST" }), { params: Promise.resolve({ id: "run", action: "retry" }) });
 
         expect(response.status).toBe(200);
-        expect(mocks.updateAgentRunById).toHaveBeenCalledWith("run", expect.objectContaining({ status: "planning", tasks: [], reviewed: false, assetIds: [] }), { type: "run.retry.requested" }, ["failed"]);
+        expect(mocks.updateAgentRunById).toHaveBeenCalledWith("run", expect.objectContaining({ status: "planning", tasks: [], reviewed: false, assetIds: [], planningAttemptId: expect.any(String) }), { type: "run.retry.requested" }, ["failed"]);
+        expect(mocks.abortAgentRun).not.toHaveBeenCalled();
         expect(mocks.scheduleGenerationTask).toHaveBeenCalledWith("agent", "run", expect.objectContaining({ executionPhase: "created", nextPollAt: expect.any(Number), lastUpstreamStatus: "retry" }));
     });
 

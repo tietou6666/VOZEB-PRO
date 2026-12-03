@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SystemChannelAdvancedConfig, SystemModelChannel } from "@/lib/auth/store";
 import { fetchInternalApi } from "@/lib/server/internal-origin";
+import { readVerifiedSystemAiBusinessRequestId, systemAiBillingHeaders } from "@/lib/server/system-ai-billing";
 import { getTextPlanningRuntime, isStructuredTextFailure, rankTextPlanningCandidates, requestStructuredText, resetTextPlanningRuntime, type TextPlanningCandidate } from "./text-planning-runtime";
 
 vi.mock("@/lib/server/internal-origin", () => ({ fetchInternalApi: vi.fn() }));
@@ -88,8 +89,8 @@ describe("text planning runtime protocol matrix", () => {
 
         const result = await requestStructuredText({
             ...requestInput(candidate("newapi")),
-            headers: { "idempotency-key": "planning-one", "x-vozeb-pro-points-idempotency-key": "billing-tool" },
-            fallbackHeaders: { "idempotency-key": "planning-one", "x-vozeb-pro-points-idempotency-key": "billing-json" },
+            headers: { "idempotency-key": "planning-one", ...systemAiBillingHeaders("planner", "billing-tool", "model-one") },
+            fallbackHeaders: { "idempotency-key": "planning-one", ...systemAiBillingHeaders("planner", "billing-json", "model-one") },
             preferNativeTools: true,
             validateArguments: (argumentsText) => !("script" in JSON.parse(argumentsText)),
             onInvalidResponse,
@@ -101,7 +102,7 @@ describe("text planning runtime protocol matrix", () => {
         expect(JSON.parse(String(mockedFetch.mock.calls[1]?.[1]?.body))).not.toHaveProperty("tools");
         expect(new Headers(mockedFetch.mock.calls[0]?.[1]?.headers).get("idempotency-key")).toBe("planning-one:chat-tool");
         expect(new Headers(mockedFetch.mock.calls[1]?.[1]?.headers).get("idempotency-key")).toBe("planning-one:chat-json");
-        expect(new Headers(mockedFetch.mock.calls[0]?.[1]?.headers).get("x-vozeb-pro-points-idempotency-key")).toBe("billing-tool");
+        expect(new Headers(mockedFetch.mock.calls[0]?.[1]?.headers).get("x-vozeb-pro-points-idempotency-key")).toBe("billing-tool:chat-tool");
         expect(new Headers(mockedFetch.mock.calls[1]?.[1]?.headers).get("x-vozeb-pro-points-idempotency-key")).toBe("billing-json");
         expect(onInvalidResponse).toHaveBeenCalledOnce();
     });
@@ -115,8 +116,8 @@ describe("text planning runtime protocol matrix", () => {
 
         const result = await requestStructuredText({
             ...requestInput(candidate("newapi")),
-            headers: { "idempotency-key": "planning-repair", "x-vozeb-pro-logical-model": "planner", "x-vozeb-pro-points-idempotency-key": "billing-tool" },
-            fallbackHeaders: { "idempotency-key": "planning-repair", "x-vozeb-pro-logical-model": "planner", "x-vozeb-pro-points-idempotency-key": "billing-json" },
+            headers: { "idempotency-key": "planning-repair", ...systemAiBillingHeaders("planner", "billing-tool", "model-one") },
+            fallbackHeaders: { "idempotency-key": "planning-repair", ...systemAiBillingHeaders("planner", "billing-json", "model-one") },
             preferNativeTools: true,
             validateArguments: (argumentsText) => !("script" in JSON.parse(argumentsText)),
             onInvalidResponse,
@@ -129,7 +130,7 @@ describe("text planning runtime protocol matrix", () => {
         expect(repairBody).toMatchObject({ response_format: { type: "json_object" } });
         expect(JSON.stringify(repairBody.messages)).toContain("上一轮响应没有通过结构校验");
         expect(new Headers(mockedFetch.mock.calls[2]?.[1]?.headers).get("idempotency-key")).toBe("planning-repair:chat-repair");
-        expect(new Headers(mockedFetch.mock.calls[2]?.[1]?.headers).get("x-vozeb-pro-points-idempotency-key")).toBe("billing-json:repair");
+        expect(readVerifiedSystemAiBusinessRequestId(new Headers(mockedFetch.mock.calls[2]?.[1]?.headers), "planner", "model-one")).toBe("billing-json:repair");
         expect(onInvalidResponse).toHaveBeenCalledTimes(2);
     });
 
@@ -457,6 +458,13 @@ describe("text planning runtime protocol matrix", () => {
         expect(mockedFetch).toHaveBeenCalledTimes(1);
     });
 
+    it("does not replay a rejected complete request when streaming is disabled", async () => {
+        mockedFetch.mockImplementation(async () => new Response("request rejected", { status: 422 }));
+
+        await expect(requestStructuredText({ ...requestInput(candidate("newapi", { streaming: { enabled: false } })), stream: true })).rejects.toMatchObject({ status: 422 });
+        expect(mockedFetch).toHaveBeenCalledOnce();
+    });
+
     it("模型级流式配置覆盖渠道级设置", async () => {
         mockedFetch.mockResolvedValue(new Response('data: {"choices":[{"delta":{"content":"{}"}}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } }));
 
@@ -486,15 +494,36 @@ describe("text planning runtime protocol matrix", () => {
         expect(String(mockedFetch.mock.calls[0]?.[0])).toContain("/planner/stream");
     });
 
-    it("流式请求被渠道拒绝时回退一次完整 JSON 请求", async () => {
-        mockedFetch.mockResolvedValueOnce(new Response("stream unsupported", { status: 422 })).mockResolvedValueOnce(chatJsonResponse());
+    it.each(["chat", "responses"] as const)("re-signs the %s streaming billing key and preserves the complete key on replay", async (protocol) => {
+        mockedFetch.mockImplementation(async (_url, init) => {
+            if (JSON.parse(String(init?.body)).stream) return new Response("stream unsupported", { status: 422 });
+            return protocol === "chat" ? chatJsonResponse() : Response.json({ output_text: "{}" });
+        });
+        const billingId = "agent-plan:stream-fallback";
+        const configured = protocol === "chat" ? candidate("newapi") : candidate("compatible", { createPath: "/responses" });
+        const input = { ...requestInput(configured), headers: { "idempotency-key": "stream-fallback", ...systemAiBillingHeaders("planner", billingId, "model-one") }, stream: true };
 
-        await expect(requestStructuredText({ ...requestInput(candidate("newapi")), headers: { "idempotency-key": "stream-fallback" }, stream: true })).resolves.toMatchObject({ arguments: "{}" });
-        expect(mockedFetch).toHaveBeenCalledTimes(2);
+        for (let replay = 0; replay < 2; replay += 1) await expect(requestStructuredText(input)).resolves.toMatchObject({ protocol, transport: "complete", arguments: "{}" });
+
+        expect(mockedFetch).toHaveBeenCalledTimes(4);
         expect(JSON.parse(String(mockedFetch.mock.calls[0]?.[1]?.body))).toMatchObject({ stream: true });
         expect(JSON.parse(String(mockedFetch.mock.calls[1]?.[1]?.body))).not.toHaveProperty("stream");
-        expect(new Headers(mockedFetch.mock.calls[0]?.[1]?.headers).get("idempotency-key")).toContain(":chat-json-stream");
-        expect(new Headers(mockedFetch.mock.calls[1]?.[1]?.headers).get("idempotency-key")).toContain(":chat-json");
+        const headers = mockedFetch.mock.calls.map(([, init]) => new Headers(init?.headers));
+        const streamSuffix = `${protocol}-json-stream`;
+        const completeSuffix = `${protocol}-json`;
+        expect(headers.map((item) => item.get("idempotency-key"))).toEqual([streamSuffix, completeSuffix, streamSuffix, completeSuffix].map((suffix) => `stream-fallback:${suffix}`));
+        expect(headers.map((item) => readVerifiedSystemAiBusinessRequestId(item, "planner", "model-one"))).toEqual([`${billingId}:${streamSuffix}`, billingId, `${billingId}:${streamSuffix}`, billingId]);
+    });
+
+    it("refunds the billed response when a stream ends with a read error", async () => {
+        const headers = { "content-type": "text/event-stream", "x-vozeb-pro-points-cost": "0", "x-vozeb-pro-points-record-id": "stream-charge" };
+        const body = new ReadableStream({ pull: (controller) => controller.error(new Error("stream interrupted")) });
+        mockedFetch.mockResolvedValue(new Response(body, { headers }));
+        const onInvalidResponse = vi.fn();
+
+        await expect(requestStructuredText({ ...requestInput(candidate("newapi")), stream: true, onInvalidResponse })).rejects.toThrow("stream interrupted");
+        expect(onInvalidResponse).toHaveBeenCalledOnce();
+        expect(onInvalidResponse.mock.calls[0][0].get("x-vozeb-pro-points-record-id")).toBe("stream-charge");
     });
 });
 

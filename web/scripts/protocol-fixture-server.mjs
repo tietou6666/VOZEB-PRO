@@ -119,6 +119,11 @@ async function handleFixtureRequest({ request, response, url, body, tasks, reque
         const model = requestedModel(body, request.headers["content-type"] || "");
         if (shouldFailRequest(request, model)) return sendJson(response, model.includes("-fail") ? 400 : 503, { error: { message: "fixture text failure" } });
         const toolName = selectedToolName(payload);
+        const authorization = request.headers.authorization || "";
+        if (toolName === "create_agent_plan" && authorization.startsWith("Bearer e2e-agent-billing-")) {
+            if (payload.stream === true) return sendJson(response, 422, { error: { message: "fixture planner does not support streaming" } });
+            if (authorization.endsWith("-reject")) return sendJson(response, 422, { error: { message: "fixture planner rejected the complete request" } });
+        }
         const argumentsText = toolName
             ? JSON.stringify(toolArguments(toolName, payload))
             : plannerRequestText(payload).includes("反推提示词")
@@ -356,6 +361,7 @@ function toolArguments(name, payload) {
         };
     }
     if (name === "create_agent_plan") {
+        if (plannerRequestText(payload).includes("核对协议测试的 Agent 规划积分")) return { intent: "conversation", objective: "核对规划积分", reply: "协议测试规划已完成。", decisions: [], deliverables: [] };
         if (plannerRequestText(payload).includes("反推提示词")) {
             const input = JSON.parse(plannerRequestText(payload));
             return {

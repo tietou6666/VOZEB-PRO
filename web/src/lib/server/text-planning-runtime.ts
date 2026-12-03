@@ -4,7 +4,7 @@ import { fetchInternalApi } from "@/lib/server/internal-origin";
 import { resolveModelRequestTimeoutMs } from "@/lib/server/model-request-policy";
 import { buildProviderRequest, isProviderBusinessError, readProviderError, readProviderString, readProviderValue } from "@/lib/server/provider-task-config";
 import { extractJsonObjectText } from "@/lib/server/structured-model-output";
-import { SYSTEM_AI_LOGICAL_MODEL_HEADER, SYSTEM_AI_POINTS_IDEMPOTENCY_HEADER, SYSTEM_AI_UPSTREAM_MODEL_HEADER, systemAiBillingHeaders } from "@/lib/server/system-ai-billing";
+import { readVerifiedSystemAiBusinessRequestId, SYSTEM_AI_LOGICAL_MODEL_HEADER, systemAiBillingHeaders } from "@/lib/server/system-ai-billing";
 import { interpolateModelPath, resolveTextProtocol } from "@/lib/server/text-protocol-resolver";
 import { resolveChannelModelConfig } from "@/lib/channel-protocol-registry";
 
@@ -103,10 +103,9 @@ export async function requestStructuredText(input: StructuredTextRequest): Promi
         for (const [index, request] of requests.entries()) {
             try {
                 const response = await requestTextProtocol(input, request);
-                if (request.stream) await input.onStreamStart?.();
                 return await readStructuredResponse(input, request, response, startedAt);
             } catch (error) {
-                if (input.stream && input.streamFallback !== false && index === 0 && shouldFallbackFromStream(error)) {
+                if (request.stream && input.streamFallback !== false && shouldFallbackFromStream(error)) {
                     const fallback = await requestStructuredText({ ...input, stream: false, streamFallback: false });
                     return { ...fallback, fallbackReason: error instanceof Error ? error.message : "上游不支持流式规划" };
                 }
@@ -268,10 +267,10 @@ function parsePromptJsonValue(value: string) {
 
 async function requestTextProtocol(input: StructuredTextRequest, request: ProtocolRequest) {
     const base = `${input.origin}/api/ai/system/${encodeURIComponent(input.candidate.channelId)}`;
-    const headers = request.variant === "repair" ? repairRequestHeaders(input) : new Headers(request.variant !== "tool" && input.fallbackHeaders ? input.fallbackHeaders : input.headers);
+    const headers = new Headers(request.variant !== "tool" && input.fallbackHeaders ? input.fallbackHeaders : input.headers);
     headers.set("content-type", "application/json");
     if (input.cookie) headers.set("cookie", input.cookie);
-    scopeProtocolIdempotency(headers, request.protocol, request.variant, request.stream);
+    scopeProtocolIdempotency(headers, request, input.candidate.upstreamModel);
     const timeoutSignal = AbortSignal.timeout(resolveModelRequestTimeoutMs(input.candidate, "text"));
     const signal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
     try {
@@ -282,21 +281,20 @@ async function requestTextProtocol(input: StructuredTextRequest, request: Protoc
     }
 }
 
-function repairRequestHeaders(input: StructuredTextRequest) {
-    const headers = new Headers(input.fallbackHeaders || input.headers);
-    const logicalModel = headers.get(SYSTEM_AI_LOGICAL_MODEL_HEADER)?.trim();
-    const businessRequestId = headers.get(SYSTEM_AI_POINTS_IDEMPOTENCY_HEADER)?.trim();
-    const upstreamModel = headers.get(SYSTEM_AI_UPSTREAM_MODEL_HEADER)?.trim() || input.candidate.upstreamModel;
-    if (!logicalModel || !businessRequestId) return headers;
-    Object.entries(systemAiBillingHeaders(logicalModel, `${businessRequestId}:repair`, upstreamModel)).forEach(([name, value]) => headers.set(name, value));
-    return headers;
-}
-
-function scopeProtocolIdempotency(headers: Headers, protocol: TextPlanningProtocol, variant: ProtocolRequest["variant"], stream = false) {
+function scopeProtocolIdempotency(headers: Headers, { protocol, variant, stream }: ProtocolRequest, upstreamModel: string) {
+    const suffix = `${protocol}-${variant}${stream ? "-stream" : ""}`;
     for (const name of ["idempotency-key", "x-client-request-id"]) {
         const value = headers.get(name)?.trim();
-        if (value) headers.set(name, `${value}:${protocol}-${variant}${stream ? "-stream" : ""}`);
+        if (value) headers.set(name, `${value}:${suffix}`);
     }
+
+    // Keep complete JSON replays on their original billing identity.
+    if (!stream && variant === "json") return;
+    const logicalModel = headers.get(SYSTEM_AI_LOGICAL_MODEL_HEADER)?.trim();
+    if (!logicalModel) return;
+    const businessRequestId = readVerifiedSystemAiBusinessRequestId(headers, logicalModel, upstreamModel);
+    if (!businessRequestId) return;
+    Object.entries(systemAiBillingHeaders(logicalModel, `${businessRequestId}:${variant === "repair" ? "repair" : suffix}`, upstreamModel)).forEach(([name, value]) => headers.set(name, value));
 }
 
 async function readStructuredResponse(input: StructuredTextRequest, request: ProtocolRequest, response: Response, startedAt: number): Promise<TextPlanningCall> {
@@ -305,7 +303,14 @@ async function readStructuredResponse(input: StructuredTextRequest, request: Pro
         throw new TextPlanningRequestError(safeUpstreamError(raw, response.status), response.status, retryableStatus(response.status));
     }
     const streamed = request.stream ? createStreamAccumulator(request.protocol, input.tool.name, request.resultField, input.allowNaturalLanguage) : undefined;
-    const body = request.stream ? await readResponseBody(response, streamed) : await response.text();
+    let body: Awaited<ReturnType<typeof readResponseBody>>;
+    try {
+        if (request.stream) await input.onStreamStart?.();
+        body = request.stream ? await readResponseBody(response, streamed) : await response.text();
+    } catch (error) {
+        await input.onInvalidResponse?.(response.headers);
+        throw error;
+    }
     const raw = typeof body === "string" ? body : body.raw;
     let payload: Record<string, unknown> | null = null;
     try {

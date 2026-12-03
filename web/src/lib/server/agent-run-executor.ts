@@ -131,6 +131,7 @@ export async function executeAgentRun(run: AgentRun, origin: string, cookie: str
             return;
         let plan: Awaited<ReturnType<typeof parseAgentPlanCall>> | undefined;
         let latestPlanningError: unknown;
+        const planningIdentity = claimed.planningAttemptId ? `${claimed.id}:${claimed.planningAttemptId}` : claimed.id;
         for (const candidate of rankTextPlanningCandidates(candidates.map((candidate) => ({ ...candidate, channelId: candidate.channel.id })))) {
             try {
                 const { providerKind } = resolveTextProtocol({ model: candidate.upstreamModel, apiFormat: candidate.channel.apiFormat, advancedConfig: candidate.channel.advancedConfig, throughSystemProxy: true });
@@ -146,14 +147,15 @@ export async function executeAgentRun(run: AgentRun, origin: string, cookie: str
                     run.userId,
                     model,
                     false,
-                    systemAiIdempotencyKey(AGENT_PLAN_REQUEST_SCOPE, run.userId, run.id, candidate.channel.id, candidate.upstreamModel),
+                    systemAiIdempotencyKey(AGENT_PLAN_REQUEST_SCOPE, claimed.userId, planningIdentity, candidate.channel.id, candidate.upstreamModel),
                     true,
                     () =>
                         updateAgentRunById(run.id, { timings: { ...(claimed.timings || { requestAcceptedAt: claimed.createdAt }), plannerFirstByteAt: Date.now() } }, { type: "run.planning.model_connected" }, ["running"], executionId).then(
                             () => undefined,
                         ),
                 );
-                await updateAgentRunById(
+                acceptedPlan = { userId: claimed.userId, model, channelId: candidate.channel.id, upstreamModel: candidate.upstreamModel, call: planCall };
+                const validating = await updateAgentRunById(
                     run.id,
                     {
                         plannerStreamMode: planCall.transport || "complete",
@@ -163,13 +165,17 @@ export async function executeAgentRun(run: AgentRun, origin: string, cookie: str
                     ["running"],
                     executionId,
                 );
-                plan = await parseAgentPlanCall(planCall, () => refundFunctionCall(claimed.userId, model, planCall), undefined, {
+                if (!validating) {
+                    await refundAcceptedPlan();
+                    return;
+                }
+                plan = await parseAgentPlanCall(planCall, refundAcceptedPlan, undefined, {
                     allowProjectHandoff: claimed.surface === "chat" && isExplicitProjectHandoffRequest(claimed.prompt),
                     requiredGenerationMode: claimed.generationPreferences?.mode,
                 });
-                if (plan) acceptedPlan = { userId: claimed.userId, model, channelId: candidate.channel.id, upstreamModel: candidate.upstreamModel, call: planCall };
                 break;
             } catch (error) {
+                await refundAcceptedPlan();
                 if (controller.signal.aborted) throw error;
                 if (error instanceof GenerationSubmissionUncertainError) throw error;
                 latestPlanningError = error;

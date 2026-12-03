@@ -175,6 +175,17 @@ describe("createAgentRun Drama snapshot", () => {
 describe("setAgentRunStatus", () => {
     beforeEach(() => vi.clearAllMocks());
 
+    it("starts a new billing attempt only when resuming unfinished planning", async () => {
+        const run: AgentRun = { ...canvasRun(), status: "paused", planningAttemptId: "previous-plan" };
+        mocks.mutateCreativeRun.mockImplementation(async (_id, _ttl, mutate) => mutate(run)?.run);
+
+        await expect(setAgentRunStatus(run, "running")).resolves.toMatchObject({ planningAttemptId: "previous-plan" });
+        run.tasks = [];
+        const resumed = await setAgentRunStatus(run, "running");
+        expect(resumed).toMatchObject({ id: run.id, status: "running", planningAttemptId: expect.any(String) });
+        expect(resumed?.planningAttemptId).not.toBe(run.planningAttemptId);
+    });
+
     it("settles active Canvas tasks and emits terminal node operations when cancelled", async () => {
         const run = canvasRun();
         let mutation: Record<string, unknown> | null = null;

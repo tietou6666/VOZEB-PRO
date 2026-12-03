@@ -84,6 +84,7 @@ export type AgentRun = {
     assetIds: string[];
     status: AgentRunStatus;
     executionId?: string;
+    planningAttemptId?: string;
     tasks: AgentRunTask[];
     foundation?: CreativeFoundation;
     projectHandoff?: CreativeProjectHandoffPlan;
@@ -227,7 +228,7 @@ export async function setAgentRunStatus(run: AgentRun, status: AgentRunStatus) {
             const tasks = status === "cancelled" ? cancelActiveTasks(current.tasks) : current.tasks;
             const ops = status === "cancelled" && current.surface === "canvas" ? cancelledRunCanvasOps(current.id, tasks) : [];
             return {
-                run: { ...current, status, tasks, executionId: undefined, ...(status === "cancelled" ? { cancellation: undefined } : {}) },
+                run: { ...current, status, tasks, executionId: undefined, ...(status === "running" && !tasks.length ? { planningAttemptId: nanoid() } : {}), ...(status === "cancelled" ? { cancellation: undefined } : {}) },
                 event: { type: `run.${status}`, ...(ops.length ? { data: { ops } } : {}) },
                 assistant: terminalAssistant(status),
             };
@@ -260,6 +261,7 @@ export async function updateAgentRunById(
             AgentRun,
             | "status"
             | "executionId"
+            | "planningAttemptId"
             | "tasks"
             | "foundation"
             | "projectHandoff"

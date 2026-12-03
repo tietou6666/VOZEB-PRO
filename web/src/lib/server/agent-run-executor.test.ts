@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiTextMessage } from "@/types/ai";
 import type { CreativeConversationContext } from "@/lib/creative-runtime-contract";
+import { readVerifiedSystemAiBusinessRequestId } from "@/lib/server/system-ai-billing";
 import { AGENT_PLAN_SCHEMA_VERSION } from "./agent-run-audit";
 import type { AgentRun, AgentRunTask } from "./agent-run-store";
 import { canvasPlan, canvasSettings, conversationPlan, creativeImageAsset, disabledSettings, imageTask, plannerFailoverSettings, planningRun, runFixture, runWithTasks, settings } from "./agent-run-executor.test-fixtures";
@@ -1148,6 +1149,25 @@ describe("executeAgentRun backend settings", () => {
             failure: expect.any(String),
             candidateFailures: [{ channelId: "planner-channel", upstreamModel: "vendor/planner", error: expect.any(String) }],
         });
+    });
+
+    it("reuses a persisted planning attempt across executions and separates an explicit retry", async () => {
+        const run = planningRun("你在吗？");
+        mocks.getAuthSettings.mockResolvedValue(canvasSettings("image-default", "image-default-channel"));
+        mocks.fetchInternalApi.mockImplementation(async () => Response.json({ output: [{ type: "function_call", name: "create_agent_plan", arguments: JSON.stringify(conversationPlan("image-default", "在的。")) }] }));
+
+        for (const planningAttemptId of [undefined, "retry-attempt", "retry-attempt"]) {
+            mocks.run = { ...run, planningAttemptId };
+            await executeAgentRun(mocks.run, "http://localhost", "session=test");
+            expect(mocks.run).toMatchObject({ id: run.id, status: "completed" });
+        }
+
+        const keys = mocks.fetchInternalApi.mock.calls.map(([, init]) => readVerifiedSystemAiBusinessRequestId(new Headers(init.headers), "planner", "vendor/planner"));
+        expect(keys).toHaveLength(3);
+        expect(keys[0]).toMatch(/^agent-plan:/);
+        expect(keys[1]).toMatch(/^agent-plan:/);
+        expect(keys[0]).not.toBe(keys[1]);
+        expect(keys[1]).toBe(keys[2]);
     });
 
     it("refunds a zero-cost planning record when persisting the conversation reply fails", async () => {
