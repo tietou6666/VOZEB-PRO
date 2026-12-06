@@ -380,9 +380,11 @@ export async function createUpstream(
     const requestBody = multipart
         ? await buildOpenAiVideoFormData({
               model: channel.model,
+              protocol: channel.advancedConfig?.protocol,
               prompt,
-              seconds: values.seconds as number,
-              resolution: values.resolution as string,
+              seconds: values.seconds,
+              resolution: values.resolution,
+              ratio: values.size?.includes(":") ? values.ratio : undefined,
               width: dimensions.width,
               height: dimensions.height,
               imageUrls: firstFrameUrl ? [firstFrameUrl] : images,

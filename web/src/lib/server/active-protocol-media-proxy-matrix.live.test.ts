@@ -167,6 +167,43 @@ describe("active protocols through persisted admin settings and the system proxy
         expectProxyRequests(channel, createPath, model, true, operation.queryPath, referenced.id);
     });
 
+    it.each([
+        { size: "1:1", quality: "2K", resolution: "2K", ratio: "1:1", pixelSize: null },
+        { size: "21:9", quality: "2K", resolution: "2K", ratio: "21:9", pixelSize: null },
+        { size: "1:1", quality: "1080", resolution: null, ratio: "1:1", pixelSize: "1080x1080" },
+        { size: "1:1", quality: "768", resolution: "768P", ratio: "1:1", pixelSize: "768x768" },
+        { size: "auto", quality: "2k", resolution: "2K", ratio: null, pixelSize: null },
+        { size: "1:1", quality: "auto", resolution: null, ratio: "1:1", pixelSize: null },
+        { size: "1536x1024", quality: "2K", resolution: "2K", ratio: null, pixelSize: "1536x1024" },
+    ])("preserves MiniMax-H3 $quality with size $size through New API", async ({ size, quality, resolution, ratio, pixelSize }) => {
+        const definition = VIDEO_PROTOCOLS.find((item) => item.id === "newapi")!;
+        const model = "MiniMax-H3";
+        const operation = protocolOperation(definition, "video", model);
+        const channel = await configureProxyChannel(definition, "video", model, protocolAdvancedConfig(definition.id, operation, model));
+        const created = await createUpstream(
+            "proxy-user",
+            INTERNAL_ORIGIN,
+            "",
+            channel.config,
+            "animate the reference image",
+            { ...videoParameters(), size, vquality: quality },
+            [{ type: "image", url: PNG_DATA_URL }],
+            MULTIPLIERS,
+            "image-video-minimax-h3",
+        );
+
+        await expectVideoResult(channel, created);
+        expectProxyRequests(channel, operation.createPath, model, true, operation.queryPath, created.id);
+        const submission = fixture.requests.find((request) => request.method === "POST")!;
+        const form = await new Response(new Uint8Array(submission.body), { headers: { "Content-Type": submission.contentType } }).formData();
+        expect(form.get("resolution")).toBe(resolution);
+        expect(form.get("ratio")).toBe(ratio);
+        expect(form.get("size")).toBe(pixelSize);
+        const reference = form.get("input_reference");
+        expect(reference).toBeInstanceOf(File);
+        expect(Buffer.from(await (reference as File).arrayBuffer())).toEqual(Buffer.from(PNG_DATA_URL.split(",")[1], "base64"));
+    });
+
     it.each(AUDIO_PROTOCOLS)("persists and routes $id audio requests and returned media", async (definition) => {
         const model = protocolModel(definition, "audio");
         const operation = protocolOperation(definition, "audio", model);

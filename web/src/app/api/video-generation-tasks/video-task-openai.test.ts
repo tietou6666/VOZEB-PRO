@@ -10,8 +10,12 @@ describe("deployed Grok multipart resolution contract", () => {
             expect(form.has("size")).toBe(false);
         }
     });
-    it("keeps other OpenAI video forms unchanged", async () => {
-        const form = await buildOpenAiVideoFormData({ model: "sora-2", prompt: "fixture", seconds: 10, resolution: "720p", imageUrls: [], origin: "http://localhost", cookie: "" });
+    it.each([
+        { model: "sora-2", protocol: "newapi" },
+        { model: "MiniMax-H3", protocol: "openai" },
+    ] as const)("omits Metaso fields for $protocol/$model", async ({ model, protocol }) => {
+        const form = await buildOpenAiVideoFormData({ model, protocol, prompt: "fixture", seconds: 10, resolution: "2K", ratio: "1:1", imageUrls: [], origin: "http://localhost", cookie: "" });
         expect(form.has("resolution")).toBe(false);
+        expect(form.has("ratio")).toBe(false);
     });
 });
