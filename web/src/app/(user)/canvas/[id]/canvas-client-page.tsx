@@ -385,6 +385,7 @@ function VozebProCanvasPage() {
                         panelNode.type === CanvasNodeType.Config ? (
                             <CanvasConfigComposer
                                 value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
+                                metadata={panelNode.metadata}
                                 inputs={configInputsById.get(panelNode.id) || []}
                                 onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
                                 onClose={() => setDialogNodeId(null)}

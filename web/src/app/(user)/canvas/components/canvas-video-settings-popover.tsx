@@ -43,12 +43,13 @@ export function CanvasVideoSettingsPopover({ config, metadata, references, onCon
     const summary = canvasVideoPreferenceSummary(preferences);
     const fullSummary = generationPreferenceSummary("video", preferences);
     const referenceLabel = canvasVideoReferenceModeLabel(metadata?.videoReferenceMode);
+    const profile = canvasModelCapabilityProfile(config);
 
     return (
         <CreativeGenerationPreferences
             capability="video"
             preferences={preferences}
-            capabilityProfile={canvasModelCapabilityProfile(config)}
+            capabilityProfile={profile}
             triggerLabel={summary}
             triggerAriaLabel={`视频设置：${referenceLabel} · ${fullSummary}`}
             triggerIcon={<SlidersHorizontal className="size-4" />}
@@ -57,7 +58,7 @@ export function CanvasVideoSettingsPopover({ config, metadata, references, onCon
             placement={responsivePlacement}
             autoAdjustOverflow
             showCount={false}
-            videoReferenceContent={<CanvasVideoReferenceSettings metadata={metadata} references={references} theme={theme} compact onChange={onMetadataChange} />}
+            videoReferenceContent={<CanvasVideoReferenceSettings metadata={metadata} references={references} maxReferenceImages={profile?.maxReferenceImages} theme={theme} compact onChange={onMetadataChange} />}
             onChange={(patch) => applyVideoPreferencePatch(patch, onConfigChange)}
         />
     );

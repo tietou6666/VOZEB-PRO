@@ -2,6 +2,7 @@ import { normalizeVideoReferenceRole, type CreativeVideoReferenceMode, type Vide
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
+import type { NodeGenerationInput } from "../components/canvas-node-generation";
 import type { CanvasNodeMetadata, CanvasVideoFrameSelection, CanvasVideoReferenceSnapshot } from "../types";
 import type { CanvasResourceReference } from "./canvas-resource-references";
 
@@ -40,6 +41,19 @@ export function normalizeCanvasVideoReferenceMode(value: unknown): CreativeVideo
 export function canvasVideoReferenceModeLabel(value: unknown) {
     const mode = normalizeCanvasVideoReferenceMode(value);
     return mode === "first_frame" ? "首帧" : mode === "first_last" ? "首尾帧" : "普通参考";
+}
+
+export function canvasVideoImageCount(metadata: CanvasNodeMetadata | undefined, inputs: readonly (CanvasResourceReference | NodeGenerationInput)[], composerContent = metadata?.composerContent || "") {
+    const mentions = new Set(Array.from(composerContent.matchAll(/@\[node:([^\]]+)\]/g), (match) => match[1]));
+    const selected = new Set<string>();
+    for (const input of inputs) {
+        const kind = "kind" in input ? input.kind : input.type;
+        if (kind === "image" && (!mentions.size || mentions.has(input.nodeId))) selected.add(input.nodeId);
+    }
+    const mode = normalizeCanvasVideoReferenceMode(metadata?.videoReferenceMode);
+    if (mode !== "reference" && metadata?.videoFirstFrame) selected.add(metadata.videoFirstFrame.nodeId || metadata.videoFirstFrame.source);
+    if (mode === "first_last" && metadata?.videoLastFrame) selected.add(metadata.videoLastFrame.nodeId || metadata.videoLastFrame.source);
+    return selected.size;
 }
 
 export function canvasVideoReferenceModePatch(mode: CreativeVideoReferenceMode): Partial<CanvasNodeMetadata> {

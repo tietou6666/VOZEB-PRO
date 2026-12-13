@@ -71,6 +71,31 @@ export function e2eSettingsPatch() {
     };
 }
 
+export async function setCanvasVideoLimit(request: APIRequestContext, maxReferenceImages?: number) {
+    const settings = e2eSettingsPatch();
+    const model = "MiniMax-H3";
+    const primary = settings.systemChannels[0];
+    const video = { ...primary.advancedConfig.operationConfigs.video, protocol: "newapi" };
+    const channel = {
+        ...primary,
+        id: "e2e-h3",
+        models: [model],
+        advancedConfig: { ...primary.advancedConfig, protocol: "newapi", modelCapabilities: { "minimax-h3": "video" }, modelConfigs: { "minimax-h3": video }, operationConfigs: { video } },
+    };
+    const binding = { id: "h3", channelId: channel.id, upstreamModel: model, enabled: true, priority: 1, capabilityProfile: { maxReferenceImages } };
+    const data = maxReferenceImages
+        ? {
+              ...settings,
+              systemChannels: [...settings.systemChannels, channel],
+              logicalModels: [{ id: model, name: model, capability: "video", enabled: true, bindings: [binding] }],
+              defaultModels: { ...settings.defaultModels, videoModel: model },
+              modelPointCosts: { ...settings.modelPointCosts, [model]: 0 },
+          }
+        : settings;
+    const response = await request.patch("/api/admin/settings", { data });
+    if (!response.ok()) throw new Error(await response.text());
+}
+
 function channel(id: string, name: string, apiKey: string, modelCapabilities: Record<string, string>, modelConfigs: Record<string, unknown>) {
     return {
         id,

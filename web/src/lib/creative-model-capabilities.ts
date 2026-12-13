@@ -2,7 +2,7 @@ import type { LogicalModelCapabilityProfile } from "@/lib/auth/store-types";
 import { isCreativeAutoValue, type CreativeGenerationPreferences } from "@/lib/creative-runtime-contract";
 
 export type CreativeMediaCapability = "image" | "video" | "audio";
-export type CreativeModelCapabilityProfile = Pick<LogicalModelCapabilityProfile, "aspectRatios" | "imageQualities" | "resolutions" | "durationSeconds" | "minDurationSeconds" | "maxDurationSeconds" | "maxBatchSize">;
+export type CreativeModelCapabilityProfile = Pick<LogicalModelCapabilityProfile, "aspectRatios" | "imageQualities" | "resolutions" | "durationSeconds" | "minDurationSeconds" | "maxDurationSeconds" | "maxReferenceImages" | "maxBatchSize">;
 export type CreativeModelCapabilityOption = {
     id: string;
     name: string;
@@ -16,7 +16,8 @@ type LogicalModelLike = {
 };
 
 export function creativeModelProfileForLogicalModel(model: LogicalModelLike | undefined): CreativeModelCapabilityProfile | undefined {
-    const profiles = (model?.bindings || []).filter((binding) => binding.enabled && binding.capabilityProfile).map((binding) => binding.capabilityProfile!);
+    const bindings = (model?.bindings || []).filter((binding) => binding.enabled);
+    const profiles = bindings.flatMap((binding) => binding.capabilityProfile || []);
     if (!profiles.length) return undefined;
     return compactProfile({
         aspectRatios: unionTextLists(profiles.map((profile) => profile.aspectRatios)),
@@ -25,6 +26,7 @@ export function creativeModelProfileForLogicalModel(model: LogicalModelLike | un
         durationSeconds: unionNumberLists(profiles.map((profile) => profile.durationSeconds)),
         minDurationSeconds: minimum(profiles.map((profile) => profile.minDurationSeconds)),
         maxDurationSeconds: maximum(profiles.map((profile) => profile.maxDurationSeconds)),
+        maxReferenceImages: bindings.every((binding) => binding.capabilityProfile?.maxReferenceImages) ? maximum(profiles.map((profile) => profile.maxReferenceImages)) : undefined,
         maxBatchSize: maximum(profiles.map((profile) => profile.maxBatchSize)),
     });
 }
@@ -40,6 +42,7 @@ export function creativeSelectedModelProfile(models: readonly CreativeModelCapab
         durationSeconds: intersectNumberLists(profiles.map((profile) => profile.durationSeconds)),
         minDurationSeconds: maximum(profiles.map((profile) => profile.minDurationSeconds)),
         maxDurationSeconds: minimum(profiles.map((profile) => profile.maxDurationSeconds)),
+        maxReferenceImages: minimum(profiles.map((profile) => profile.maxReferenceImages)),
         maxBatchSize: selected.every((model) => model.capabilityProfile?.maxBatchSize) ? selected.reduce((total, model) => total + model.capabilityProfile!.maxBatchSize!, 0) : undefined,
     });
 }

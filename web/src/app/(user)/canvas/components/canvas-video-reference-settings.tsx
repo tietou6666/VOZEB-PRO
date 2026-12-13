@@ -1,5 +1,6 @@
 "use client";
 
+import { App } from "antd";
 import { ImageIcon, X } from "lucide-react";
 import { useState } from "react";
 
@@ -9,7 +10,7 @@ import type { CreativeVideoReferenceMode, VideoReferenceRole } from "@/lib/video
 
 import type { CanvasNodeMetadata, CanvasVideoFrameSelection } from "../types";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
-import { canvasVideoFrameSelection, canvasVideoFrameSelectionPatch, canvasVideoReferenceModePatch, normalizeCanvasVideoReferenceMode } from "../utils/canvas-video-references";
+import { canvasVideoFrameSelection, canvasVideoFrameSelectionPatch, canvasVideoImageCount, canvasVideoReferenceModePatch, normalizeCanvasVideoReferenceMode } from "../utils/canvas-video-references";
 
 type FrameRole = Extract<VideoReferenceRole, "first_frame" | "last_frame">;
 
@@ -22,16 +23,19 @@ const referenceModes: Array<{ value: CreativeVideoReferenceMode; label: string; 
 export function CanvasVideoReferenceSettings({
     metadata,
     references,
+    maxReferenceImages,
     theme,
     compact = false,
     onChange,
 }: {
     metadata?: CanvasNodeMetadata;
     references: CanvasResourceReference[];
+    maxReferenceImages?: number;
     theme: CanvasTheme;
     compact?: boolean;
     onChange: (patch: Partial<CanvasNodeMetadata>) => void;
 }) {
+    const { message } = App.useApp();
     const mode = normalizeCanvasVideoReferenceMode(metadata?.videoReferenceMode);
     const [activeRole, setActiveRole] = useState<FrameRole>("first_frame");
     const [feedback, setFeedback] = useState("");
@@ -39,6 +43,10 @@ export function CanvasVideoReferenceSettings({
     const frameOptions = references.filter((reference) => reference.kind === "image").map((reference) => ({ reference, selection: canvasVideoFrameSelection(reference) }));
 
     const updateMode = (nextMode: CreativeVideoReferenceMode) => {
+        if (nextMode === "first_last" && maxReferenceImages === 1) {
+            message.warning("当前模型最多支持 1 张参考图，首尾帧需要 2 张，请选择首帧或普通参考。");
+            return;
+        }
         onChange(canvasVideoReferenceModePatch(nextMode));
         setActiveRole("first_frame");
         setFeedback("");
@@ -50,7 +58,12 @@ export function CanvasVideoReferenceSettings({
         }
         const otherRole = selectedRole === "first_frame" ? "last_frame" : "first_frame";
         const otherSelection = otherRole === "first_frame" ? metadata?.videoFirstFrame : metadata?.videoLastFrame;
-        onChange(canvasVideoFrameSelectionPatch(metadata, selectedRole, selection));
+        const patch = canvasVideoFrameSelectionPatch(metadata, selectedRole, selection);
+        if (maxReferenceImages && canvasVideoImageCount({ ...metadata, ...patch }, references) > maxReferenceImages) {
+            setFeedback(`当前模型最多支持 ${maxReferenceImages} 张参考图，首尾帧也计入张数，请先移除其他图片引用。`);
+            return;
+        }
+        onChange(patch);
         setFeedback(sameFrameSelection(selection, otherSelection) ? `已将该图片从${frameRoleLabel(otherRole)}移除，首尾帧不能使用同一张图` : `已设置${frameRoleLabel(selectedRole)}`);
     };
 

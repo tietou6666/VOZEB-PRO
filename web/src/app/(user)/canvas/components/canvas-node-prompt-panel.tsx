@@ -17,8 +17,9 @@ import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasCameraControl } from "./canvas-camera-control";
 import { CanvasNodeType, isCanvasImageNodeType, type CanvasGenerationMode, type CanvasNodeData } from "../types";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
-import { buildCanvasNodeConfig, canvasAudioConfigPatch, canvasVideoConfigPatch } from "../utils/canvas-node-config";
-import { canvasModelConfigPatch } from "../utils/canvas-model-capabilities";
+import { buildCanvasNodeConfig, canvasAudioConfigPatch, canvasVideoConfigPatch, resolveCanvasGenerationModel } from "../utils/canvas-node-config";
+import { canvasModelConfigPatch, canvasVideoImageLimit } from "../utils/canvas-model-capabilities";
+import { canvasVideoImageCount } from "../utils/canvas-video-references";
 import { PANORAMA_IMAGE_SIZE } from "../utils/canvas-panorama";
 
 export type CanvasNodeGenerationMode = CanvasGenerationMode;
@@ -44,10 +45,17 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const mode = defaultMode(node.type);
     const config = buildNodeConfig(globalConfig, node, mode);
+    const imageLimit = mode === "video" ? canvasVideoImageLimit(config, canvasVideoImageCount(node.metadata, mentionReferences)) : undefined;
     const hasTextContent = node.type === CanvasNodeType.Text && Boolean(node.metadata?.content?.trim());
     const hasImageContent = isCanvasImageNodeType(node.type) && Boolean(node.metadata?.content);
     const isPanorama = node.type === CanvasNodeType.Panorama;
     const prompt = node.metadata?.promptDraft ?? (hasTextContent || hasImageContent ? "" : node.metadata?.prompt || "");
+    const canGenerate = Boolean(prompt.trim()) && !imageLimit?.error;
+    const imageHint = imageLimit && (
+        <p role="status" className="mt-1.5 text-xs" style={{ color: imageLimit.error ? theme.node.danger : theme.node.muted }}>
+            {imageLimit.error || imageLimit.summary}
+        </p>
+    );
     const [expanded, setExpanded] = useState(false);
     const expandedEditorRef = useRef<HTMLTextAreaElement | null>(null);
     const credits = requestCreditCost({
@@ -66,7 +74,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
 
     const submit = () => {
         const text = prompt.trim();
-        if (!text || isRunning) return false;
+        if (!canGenerate || isRunning) return false;
         if (node.metadata?.promptDraft === undefined) updatePrompt(prompt);
         onGenerate(node.id, mode, text, prompt);
         return true;
@@ -138,6 +146,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                 </Tooltip>
             </div>
 
+            {imageHint}
             <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
                 <div className="canvas-composer-tools flex min-w-0 flex-1 flex-wrap items-center gap-2">
                     <CanvasPromptLibrary onSelect={updatePrompt} />
@@ -208,7 +217,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                     type="primary"
                     className="canvas-generate-button !h-10 !min-w-16 shrink-0 !rounded-full !px-3"
                     danger={isRunning}
-                    disabled={!isRunning && !prompt.trim()}
+                    disabled={!isRunning && !canGenerate}
                     onClick={() => (isRunning ? onStop(node.id) : submit())}
                     aria-label={isRunning ? "停止生成" : "生成"}
                 >
@@ -273,11 +282,12 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                             placeholder={promptPlaceholder(mode, hasImageContent, hasTextContent, isPanorama)}
                         />
                     </div>
+                    {imageHint}
                     <div className="mt-3 flex items-center justify-end gap-2">
                         <Button icon={<Minimize2 className="size-4" />} onClick={() => setExpanded(false)} aria-label="收起提示词输入">
                             收起
                         </Button>
-                        <Button type="primary" danger={isRunning} disabled={!isRunning && !prompt.trim()} onClick={() => (isRunning ? onStop(node.id) : submitExpanded())} aria-label={isRunning ? "停止生成" : "生成"}>
+                        <Button type="primary" danger={isRunning} disabled={!isRunning && !canGenerate} onClick={() => (isRunning ? onStop(node.id) : submitExpanded())} aria-label={isRunning ? "停止生成" : "生成"}>
                             {isRunning ? "停止生成" : "生成"}
                         </Button>
                     </div>
@@ -292,7 +302,8 @@ function defaultMode(type: CanvasNodeData["type"]): CanvasNodeGenerationMode {
 }
 
 function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mode: CanvasNodeGenerationMode): AiConfig {
-    const defaultModel = mode === "image" ? globalConfig.imageModel : mode === "video" ? globalConfig.videoModel : mode === "audio" ? globalConfig.audioModel : globalConfig.textModel;
+    if (mode === "video") return buildCanvasNodeConfig(globalConfig, node, mode, resolveCanvasGenerationModel(globalConfig, mode, node.metadata?.model));
+    const defaultModel = mode === "image" ? globalConfig.imageModel : mode === "audio" ? globalConfig.audioModel : globalConfig.textModel;
     const model = node.metadata?.model || defaultModel || (mode === "audio" ? defaultConfig.audioModel : globalConfig.model || defaultConfig.model);
     const config = buildCanvasNodeConfig(globalConfig, node, mode, model);
     return node.type === CanvasNodeType.Panorama ? { ...config, size: PANORAMA_IMAGE_SIZE } : config;

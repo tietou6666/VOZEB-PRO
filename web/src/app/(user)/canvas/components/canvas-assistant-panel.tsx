@@ -24,7 +24,8 @@ import { AgentChatComposer, AgentChatMessage, AgentPanelTabs, AgentWorkingMessag
 import { useCanvasAgentAttachments } from "./use-canvas-agent-attachments";
 import { useCanvasAgentMessageScroll } from "./use-canvas-agent-message-scroll";
 import { CANVAS_AGENT_PANEL_MOTION_MS } from "./canvas-agent-panel-motion";
-import { reconcileCreativeGenerationPreferences } from "@/lib/creative-model-capabilities";
+import { creativeSelectedModelProfile, reconcileCreativeGenerationPreferences } from "@/lib/creative-model-capabilities";
+import { videoReferenceLimitMessage } from "@/lib/video-reference-contract";
 import { clearCanvasAssistantRun, findCanvasAssistantRunSession, patchCanvasAssistantRun, setCanvasAssistantRun, type CanvasAssistantRunState, type CanvasAssistantRunStates } from "./canvas-assistant-run-state";
 import { CanvasNodeType, isCanvasImageNodeType, type CanvasAssistantMessage, type CanvasAssistantReference, type CanvasAssistantSession, type CanvasNodeData } from "../types";
 import type { CanvasAgentOp, CanvasAgentSnapshot } from "../utils/canvas-agent-ops";
@@ -129,6 +130,11 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     const { scrollRef, showLatestButton, requestLatest, scrollToLatest, handleScroll } = useCanvasAgentMessageScroll(view === "chat", messageScrollKey, messages.length ? "latest" : "top");
     const selectedSkill = skills.find((skill) => skill.id === selectedSkillId);
     const selectedModels = models.filter((model) => selectedModelIds.includes(model.id));
+    const imageLimit = creativeSelectedModelProfile(selectedModels, "video")?.maxReferenceImages;
+    const limitedModel = selectedModels.find((model) => model.capability === "video" && model.capabilityProfile?.maxReferenceImages === imageLimit);
+    const imageCount = composerAttachments.filter((item) => item.type !== "video").length;
+    const modelName = limitedModel?.name || "当前模型";
+    const imageError = videoReferenceLimitMessage(modelName, imageCount, imageLimit);
     const iconButtonStyle = { color: theme.node.muted };
     const controlTheme = { panel: theme.toolbar.panel, border: theme.node.stroke, text: theme.node.text, muted: theme.node.muted, activeBackground: theme.toolbar.activeBg, activeText: theme.toolbar.activeText };
 
@@ -405,7 +411,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
 
     const submit = async () => {
         const text = prompt.trim();
-        if (!text || isRunning) return;
+        if (!text || isRunning || imageError) return;
         setPrompt("");
         await sendMessage(text);
     };
@@ -462,7 +468,14 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
         setSmartPlanning(true);
     };
 
+    const canAddImages = (count: number) => {
+        if (!imageLimit || imageCount + count <= imageLimit) return true;
+        const action = imageCount >= imageLimit ? "请先移除其他图片" : `本次最多还能添加 ${imageLimit - imageCount} 张`;
+        message.warning(`${modelName} 最多支持 ${imageLimit} 张参考图，已选 ${imageCount} 张，${action}。`);
+        return false;
+    };
     const selectMentionReference = (id: string) => {
+        if (!selectedMediaReferenceIds.includes(id) && mentionAssets.some((asset) => asset.id === id && asset.type === "image") && !canAddImages(1)) return false;
         const nextReferenceIds = selectedMediaReferenceIds.includes(id) ? selectedMediaReferenceIds : [...selectedMediaReferenceIds, id];
         previousMediaReferenceIdsRef.current = nextReferenceIds;
         setRemovedReferenceIds((current) => {
@@ -673,6 +686,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                     ) : null}
                     <AgentChatComposer
                         prompt={prompt}
+                        disabled={Boolean(imageError)}
                         attachments={composerAttachments}
                         mentionAssets={mentionAssets}
                         selectedReferenceIds={selectedMediaReferenceIds}
@@ -681,7 +695,9 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                         theme={theme}
                         onPromptChange={setPrompt}
                         onSubmit={submit}
-                        onAddFiles={addFiles}
+                        onAddFiles={(files) => {
+                            if (canAddImages(Array.from(files || []).filter((file) => file.type.startsWith("image/")).length)) return addFiles(files);
+                        }}
                         onRetryAttachment={retryUpload}
                         onRemoveAttachment={(id) => {
                             const reference = selectedMediaReferences.find((item) => item.id === id);
@@ -690,7 +706,16 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                         }}
                         onSelectReference={selectMentionReference}
                         onRemoveReference={removeMediaReference}
-                        beforeInput={selectedSkill ? <CreativeAgentSkillCard skill={selectedSkill} onRemove={() => setSelectedSkillId(undefined)} theme={controlTheme} className="pb-1" /> : null}
+                        beforeInput={
+                            <>
+                                {selectedSkill ? <CreativeAgentSkillCard skill={selectedSkill} onRemove={() => setSelectedSkillId(undefined)} theme={controlTheme} className="pb-1" /> : null}
+                                {imageLimit ? (
+                                    <p role="status" className="pb-1 text-xs" style={{ color: imageError ? theme.node.danger : theme.node.muted }}>
+                                        {imageError || `参考图 ${imageCount}/${imageLimit} 张`}
+                                    </p>
+                                ) : null}
+                            </>
+                        }
                         left={
                             <CreativeAgentControls
                                 compact

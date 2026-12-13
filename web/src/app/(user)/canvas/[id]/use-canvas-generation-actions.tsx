@@ -11,6 +11,7 @@ import { isGenerationTaskNeedsReviewError, isGenerationTaskTerminalError } from 
 import { ImageGenerationTaskTerminalError, isImageGenerationTaskDeferredError } from "@/services/api/image";
 import { createTextGenerationTask } from "@/services/api/text";
 import { createServerVideoGenerationTask } from "@/services/api/video";
+import type { AiConfig } from "@/stores/use-config-store";
 import type { InsertAssetPayload } from "../components/canvas-asset-insert";
 import { CANVAS_AGENT_PANEL_MOTION_MS } from "../components/canvas-agent-panel-motion";
 import { retryCanvasAgentNode } from "../components/canvas-agent-node-retry";
@@ -19,6 +20,7 @@ import { type CanvasNodeGenerationMode } from "../components/canvas-node-prompt-
 import { NODE_DEFAULT_SIZE, getNodeSpec } from "../constants";
 import { CanvasNodeType, isCanvasImageNodeType, type CanvasAssistantImage, type CanvasNodeData } from "../types";
 import { applyCameraPrompt } from "../utils/canvas-camera";
+import { canvasVideoImageLimit } from "../utils/canvas-model-capabilities";
 import { fitNodeSize, nodeSizeFromRatio } from "../utils/canvas-node-size";
 import { buildPanoramaPrompt } from "../utils/canvas-panorama";
 import { canvasVideoReferenceMetadata, resolveCanvasVideoGenerationReferences, restoreCanvasVideoGenerationReferences } from "../utils/canvas-video-references";
@@ -100,6 +102,29 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
         [setNodes],
     );
 
+    const prepareVideoReferences = useCallback(
+        (config: AiConfig, source: CanvasNodeData | undefined, context: ReturnType<typeof buildNodeGenerationContext> | null, retryNode?: CanvasNodeData) => {
+            try {
+                if (!context) throw new Error("视频生成上下文已丢失，无法继续重试");
+                const references =
+                    restoreCanvasVideoGenerationReferences(retryNode?.metadata) ||
+                    resolveCanvasVideoGenerationReferences({
+                        metadata: source?.metadata,
+                        context,
+                        availableInputs: source ? buildNodeGenerationInputs(source.id, nodesRef.current, connectionsRef.current) : [],
+                        sourceImage: source && isCanvasImageNodeType(source.type) && source.metadata?.content ? canvasNodeReferenceImage(source) : undefined,
+                    });
+                const error = canvasVideoImageLimit(config, references.images.length)?.error;
+                if (error) throw new Error(error);
+                return references;
+            } catch (error) {
+                message.warning(error instanceof Error ? error.message : "请检查视频参考图");
+                return null;
+            }
+        },
+        [message],
+    );
+
     const handleGenerateNode = useCallback(
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string, promptDraft?: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
@@ -109,11 +134,14 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
                 return;
             }
 
-            setRunningNodeId(nodeId);
-            const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
             const editingTextNode = mode === "text" && Boolean(sourceTextContent);
             const rawGenerationContext = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? `请根据要求修改以下文本。\n\n原文：\n${sourceTextContent}\n\n修改要求：\n${prompt}` : prompt);
+            const videoReferences = mode === "video" ? prepareVideoReferences(generationConfig, sourceNode, rawGenerationContext) : undefined;
+            if (videoReferences === null) return;
+
+            setRunningNodeId(nodeId);
+            const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             let generationContext = rawGenerationContext;
             if (mode === "image") {
                 try {
@@ -342,13 +370,7 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
                     return;
                 }
 
-                if (mode === "video") {
-                    const videoReferences = resolveCanvasVideoGenerationReferences({
-                        metadata: sourceNode?.metadata,
-                        context: generationContext,
-                        availableInputs: buildNodeGenerationInputs(nodeId, nodesRef.current, connectionsRef.current),
-                        sourceImage: sourceNode && isCanvasImageNodeType(sourceNode.type) && sourceNode.metadata?.content ? canvasNodeReferenceImage(sourceNode) : undefined,
-                    });
+                if (videoReferences) {
                     const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                     const isEmptyVideoNode = sourceNode?.type === CanvasNodeType.Video && !sourceNode.metadata?.content;
                     const videoId = isEmptyVideoNode ? nodeId : nanoid();
@@ -542,6 +564,7 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
             message,
             openConfigDialog,
             pauseReviewedTasks,
+            prepareVideoReferences,
             projectId,
             startAndCompleteImageTask,
             startGenerationRequest,
@@ -669,6 +692,9 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
                 return;
             }
 
+            const videoReferences = isVideoRetry ? prepareVideoReferences(generationConfig, sourceNode, context, node) : undefined;
+            if (videoReferences === null) return;
+
             setRunningNodeId(node.id);
             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
             const controller = startGenerationRequest(node.id, sourceNode.id, node.id);
@@ -683,16 +709,7 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
                     await completeTextTask(node.id, generationConfig, task, controller, prompt);
                     return;
                 }
-                if (node.type === CanvasNodeType.Video) {
-                    if (!context) throw new Error("视频生成上下文已丢失，无法继续重试");
-                    const videoReferences =
-                        restoreCanvasVideoGenerationReferences(node.metadata) ||
-                        resolveCanvasVideoGenerationReferences({
-                            metadata: sourceNode.metadata,
-                            context,
-                            availableInputs: buildNodeGenerationInputs(sourceNode.id, nodesRef.current, connectionsRef.current),
-                            sourceImage: isCanvasImageNodeType(sourceNode.type) && sourceNode.metadata?.content ? canvasNodeReferenceImage(sourceNode) : undefined,
-                        });
+                if (videoReferences) {
                     const task = await createServerVideoGenerationTask(generationConfig, prompt, videoReferences.images, videoReferences.videos, videoReferences.audios, {
                         signal: controller.signal,
                         conversationId: currentProject?.creativeConversationId,
@@ -779,6 +796,7 @@ export function useCanvasGenerationActions({ state, tasks, interactions }: { sta
             message,
             openConfigDialog,
             pauseReviewedTasks,
+            prepareVideoReferences,
             projectId,
             recoverReviewedNode,
             setNodes,

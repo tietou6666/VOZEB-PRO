@@ -5,7 +5,7 @@ import sharp from "sharp";
 
 import { createCanvasProject, deleteCanvasProject, expectCanvasSaved, node, readCanvasProject } from "./canvas-e2e-helpers";
 import { billingProductsFixture, expectDialogWithinViewport, expectNoHorizontalOverflow, masonryGalleryFixture, masonryLayoutIsReady, openCreativeHistory, readMasonryLayout } from "./responsive-helpers";
-import { e2eSettingsPatch, pollTask, protocolFixtureState, resetProtocolFixture } from "./support";
+import { e2eSettingsPatch, pollTask, protocolFixtureState, resetProtocolFixture, setCanvasVideoLimit } from "./support";
 
 test("custom image URL objects preserve both managed references during Canvas generation and retry", async ({ page, request }) => {
     const settings = e2eSettingsPatch();
@@ -680,5 +680,76 @@ test("inspiration works fill each row before continuing down the shortest masonr
         expect(layout.documentScrollWidth).toBeLessThanOrEqual(layout.documentClientWidth + 1);
         expect(layout.gridScrollWidth).toBeLessThanOrEqual(layout.gridClientWidth + 1);
         expect(layout.itemsInsideGrid).toBe(true);
+    }
+});
+
+test("MiniMax-H3 Canvas enforces the saved limit on mentions and submits both images after the limit increases", async ({ page, request }) => {
+    const images = [];
+    for (const background of ["#3787be", "#e9a837"]) {
+        const bytes = await sharp({ create: { width: 64, height: 64, channels: 3, background } })
+            .png()
+            .toBuffer();
+        const upload = await request.post("/api/reference-assets", { data: { type: "image", persistent: false, dataUrl: `data:image/png;base64,${bytes.toString("base64")}`, originalName: `${images.length}.png` } });
+        expect(upload.ok(), await upload.text()).toBe(true);
+        const asset = await upload.json();
+        images.push(node(`source-${images.length}`, "image", -300, images.length * 160, 120, 120, { content: asset.url, storageKey: asset.key, serverUrl: asset.url, mimeType: asset.mimeType }));
+    }
+    const project = await createCanvasProject(request, {
+        title: "MiniMax-H3 双图生成",
+        viewport: { x: 0, y: 0, k: 1 },
+        nodes: [...images, node("config", "config", 30, 140, 300, 180, { generationMode: "video", model: "MiniMax-H3", composerContent: "让画面动起来", size: "1:1", seconds: "5", vquality: "720" })],
+        connections: images.map(({ id }) => ({ id: `${id}-config`, fromNodeId: id, toNodeId: "config" })),
+    });
+    try {
+        await setCanvasVideoLimit(request, 1);
+        await resetProtocolFixture(request);
+        await page.goto(`/canvas/${project.id}`, { waitUntil: "domcontentloaded" });
+        const config = page.locator('[data-node-id="config"]');
+        const status = config.getByRole("status");
+        const generate = config.getByRole("button", { name: /开始生成$/ });
+        await expect(status).toHaveText("参考图 2/1 张，请移除 1 张");
+        expect(await status.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+        await expect(generate).toBeDisabled();
+        const videoSettings = config.getByRole("button", { name: /^视频设置：/ });
+        await videoSettings.click();
+        await page.getByRole("button", { name: "视频参考模式：首尾帧" }).click();
+        await expect(page.getByText(/首尾帧需要 2 张/)).toBeVisible();
+        await videoSettings.click();
+        await config.click({ position: { x: 36, y: 36 } });
+        const editor = page.getByLabel("组装提示词", { exact: true });
+        await editor.fill("让画面动起来 @source-0");
+        await editor.press("Enter");
+        await expect(status).toHaveText("参考图 1/1 张");
+        await expect(generate).toBeEnabled();
+        await page.keyboard.insertText("@source-1");
+        await editor.press("Enter");
+        await expect(page.getByText("MiniMax-H3 最多支持 1 张参考图，请先移除其他图片引用。")).toBeVisible();
+        await expect(status).toHaveText("参考图 1/1 张");
+        await expectCanvasSaved(page);
+        await setCanvasVideoLimit(request, 4);
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await expect(status).toHaveText("参考图 1/4 张");
+        await config.click({ position: { x: 36, y: 36 } });
+        await expect(editor).toBeFocused();
+        await page.keyboard.insertText("@source-1");
+        await editor.press("Enter");
+        await expect(status).toHaveText("参考图 2/4 张");
+        await page.getByRole("button", { name: "关闭提示词组装" }).click();
+        const submission = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/video-generation-tasks");
+        await generate.click();
+        const response = await submission;
+        expect(response.request().postDataJSON().references).toHaveLength(2);
+        expect(response.status(), await response.text()).toBe(200);
+        const { task } = await response.json();
+        expect(task.upstreamId).toBeTruthy();
+        expect((await pollTask(request, `/api/video-tasks/${task.id}`)).status).toBe("success");
+        const requests = (await protocolFixtureState(request)).requests.filter((item) => item.method === "POST" && item.path.endsWith("/videos"));
+        expect(requests.map((item) => item.model)).toEqual(["MiniMax-H3"]);
+        await expect.poll(async () => (await readCanvasProject(request, `/api/canvas/projects/${project.id}`)).nodes.find((item) => item.type === "video")?.metadata?.status).toBe("success");
+        await expectNoHorizontalOverflow(page, "MiniMax-H3 双图生成");
+    } finally {
+        await page.goto("/canvas", { waitUntil: "domcontentloaded" });
+        await setCanvasVideoLimit(request);
+        await deleteCanvasProject(request, project.id);
     }
 });

@@ -1,6 +1,7 @@
 import { creativeModelProfileForLogicalModel, reconcileCreativeGenerationPreferences, type CreativeModelCapabilityProfile, type CreativeModelCapabilityOption } from "@/lib/creative-model-capabilities";
 import type { CreativeGenerationPreferences } from "@/lib/creative-runtime-contract";
-import type { AiConfig } from "@/stores/use-config-store";
+import { modelOptionLabel, type AiConfig } from "@/stores/use-config-store";
+import { videoReferenceLimitMessage } from "@/lib/video-reference-contract";
 
 import type { CanvasGenerationMode, CanvasNodeMetadata } from "../types";
 
@@ -8,6 +9,14 @@ type MediaMode = Extract<CanvasGenerationMode, "image" | "video">;
 
 export function canvasModelCapabilityProfile(config: AiConfig, model = config.model): CreativeModelCapabilityProfile | undefined {
     return creativeModelProfileForLogicalModel(config.logicalModels.find((item) => item.id.toLowerCase() === model.toLowerCase()));
+}
+
+export function canvasVideoImageLimit(config: AiConfig, count: number) {
+    const limit = canvasModelCapabilityProfile(config)?.maxReferenceImages;
+    if (!limit) return undefined;
+    const name = modelOptionLabel(config, config.model);
+    const error = videoReferenceLimitMessage(name, count, limit);
+    return { limit, name, error, summary: `参考图 ${count}/${limit} 张${error ? `，请移除 ${count - limit} 张` : ""}` };
 }
 
 export function canvasModelConfigPatch(config: AiConfig, model: string, mode: MediaMode): Partial<CanvasNodeMetadata> {

@@ -48,6 +48,7 @@ export function replaceCanvasAgentMention(value: string, cursor: number, alias: 
     const range = canvasAgentMentionAtCursor(value, cursor) || { start: cursor, end: cursor, query: "" };
     const before = value.slice(0, range.start);
     const after = value.slice(range.end);
+    if (!alias) return { value: before + after, cursor: before.length };
     const token = `@${alias}`;
     const separator = !after || !/^[\s，。！？、；：,.!?;:）)\]}]/u.test(after) ? " " : "";
     return {

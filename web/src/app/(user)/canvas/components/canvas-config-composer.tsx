@@ -2,18 +2,24 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "react";
-import { Button, Image } from "antd";
+import { App, Button, Image } from "antd";
 import { FileText, Image as ImageIcon, Music2, Video, X } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imagePreviewUrl } from "@/lib/media-image-url";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { NodeGenerationInput } from "./canvas-node-generation";
+import type { CanvasNodeMetadata } from "../types";
+import { canvasVideoImageCount } from "../utils/canvas-video-references";
+import { canvasVideoImageLimit } from "../utils/canvas-model-capabilities";
+import { resolveCanvasGenerationModel } from "../utils/canvas-node-config";
+import { useEffectiveConfig } from "@/stores/use-config-store";
 import { handleMentionNavigation } from "../utils/canvas-mention-navigation";
 
 type CanvasConfigComposerProps = {
     value: string;
     inputs: NodeGenerationInput[];
+    metadata?: CanvasNodeMetadata;
     onChange: (value: string) => void;
     onClose: () => void;
 };
@@ -26,7 +32,9 @@ type MentionState = {
 
 const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
 
-export function CanvasConfigComposer({ value, inputs, onChange, onClose }: CanvasConfigComposerProps) {
+export function CanvasConfigComposer({ value, inputs, metadata, onChange, onClose }: CanvasConfigComposerProps) {
+    const { message } = App.useApp();
+    const config = useEffectiveConfig();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const editorRef = useRef<HTMLDivElement>(null);
     const composingRef = useRef(false);
@@ -94,6 +102,18 @@ export function CanvasConfigComposer({ value, inputs, onChange, onClose }: Canva
     const insertReference = (input: NodeGenerationInput) => {
         const editor = editorRef.current;
         if (!editor) return;
+        if (input.image && metadata?.generationMode === "video") {
+            const model = resolveCanvasGenerationModel(config, "video", metadata.model);
+            const count = canvasVideoImageCount(metadata, inputs, `${value}@[node:${input.nodeId}]`);
+            const limit = canvasVideoImageLimit({ ...config, model }, count);
+            if (limit?.error) {
+                message.warning(`${limit.name} 最多支持 ${limit.limit} 张参考图，请先移除其他图片引用。`);
+                removeActiveMention();
+                onChange(serializeEditor(editor));
+                closeMention();
+                return;
+            }
+        }
         removeActiveMention();
         const chip = createReferenceChip(input, theme, setImagePreview);
         const space = document.createTextNode(" ");

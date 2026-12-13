@@ -3,6 +3,31 @@ import { describe, expect, it } from "vitest";
 import { creativeModelProfileForLogicalModel, creativeSelectedModelProfile, reconcileCreativeGenerationPreferences, type CreativeModelCapabilityOption } from "./creative-model-capabilities";
 
 describe("creative model capabilities", () => {
+    it("uses the largest enabled route limit and the smallest limit among selected video models", () => {
+        const profile = creativeModelProfileForLogicalModel({
+            id: "MiniMax-H3",
+            bindings: [
+                { enabled: true, capabilityProfile: { maxReferenceImages: 1 } },
+                { enabled: true, capabilityProfile: { maxReferenceImages: 4 } },
+                { enabled: false, capabilityProfile: { maxReferenceImages: 8 } },
+            ],
+        });
+        expect(profile).toEqual({ maxReferenceImages: 4 });
+        const selected = creativeSelectedModelProfile(
+            [
+                { id: "h3", name: "MiniMax-H3", capability: "video", capabilityProfile: profile },
+                { id: "other", name: "Other", capability: "video", capabilityProfile: { maxReferenceImages: 2 } },
+            ],
+            "video",
+        );
+        expect(selected?.maxReferenceImages).toBe(2);
+    });
+
+    it("does not impose a fixed limit when an enabled route has no configured maximum", () => {
+        const profile = creativeModelProfileForLogicalModel({ id: "video", bindings: [{ enabled: true, capabilityProfile: { maxReferenceImages: 1 } }, { enabled: true }] });
+        expect(profile?.maxReferenceImages).toBeUndefined();
+    });
+
     it("merges route bindings and intersects the explicitly configured options of selected models", () => {
         const first = creativeModelProfileForLogicalModel({
             id: "first",

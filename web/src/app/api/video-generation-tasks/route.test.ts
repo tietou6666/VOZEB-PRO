@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -441,6 +442,57 @@ describe("video generation candidate failover", () => {
         expect(textHeaders.get("x-vozeb-pro-upstream-model")).toBe("video-one");
         expect(textHeaders.get("x-vozeb-pro-points-idempotency-key")).toBe("video-request:video-text");
         expect(imageHeaders.get("x-vozeb-pro-points-idempotency-key")).toBe("video-request:video-image");
+    });
+
+    it.each([
+        { model: "MiniMax-H3", protocol: "newapi", limit: 4 },
+        { model: "MiniMax-H3", protocol: "newapi", limit: 2 },
+        { model: "MiniMax-H3", protocol: "openai", limit: 1 },
+        { model: "sora-2", protocol: "newapi", limit: 1 },
+    ])("rejects too many images before signing, creating or billing a $protocol/$model task (limit $limit)", async ({ model, protocol, limit }) => {
+        const advancedConfig = { protocol, requestTemplate: "multipart/form-data: model、input_reference", supportsReferenceImage: true };
+        const binding = { ...settings.logicalModels[0].bindings[0], upstreamModel: model, capabilityProfile: { maxReferenceImages: limit === 1 ? 4 : limit } };
+        mocks.getAuthSettings.mockResolvedValue({
+            ...settings,
+            systemChannels: [{ ...channels[0], models: [model], advancedConfig }],
+            logicalModels: [{ ...settings.logicalModels[0], id: model, bindings: [binding] }],
+        });
+        const images = Array.from({ length: limit + 1 }, (_, index) => ({ type: "image", url: `/api/reference-assets/${index}.png` }));
+        const response = await POST(request({ model, maxReferenceImages: 99 }, images, { surface: "canvas" }));
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({ error: `${model} 最多支持 ${limit} 张参考图，已选 ${limit + 1} 张，请移除 1 张。` });
+        expect(mocks.requireManagedMediaInputOwner).not.toHaveBeenCalled();
+        expect(mocks.normalizeImageReferences).not.toHaveBeenCalled();
+        expect(mocks.createVideoTask).not.toHaveBeenCalled();
+        expect(mocks.scheduleGenerationTask).not.toHaveBeenCalled();
+        expect(mocks.fetchInternalApi).not.toHaveBeenCalled();
+    });
+
+    it("uses the MiniMax-H3 binding that accepts all four images and keeps the first frame ahead of the references", async () => {
+        const model = "MiniMax-H3";
+        const advancedConfig = { protocol: "newapi", requestTemplate: "multipart/form-data: model、input_reference", supportsReferenceImage: true, imageToVideoPath: "/videos" };
+        const bindings = settings.logicalModels[0].bindings.map((binding, index) => ({ ...binding, upstreamModel: model, capabilityProfile: { maxReferenceImages: index === 0 ? 1 : 4 } }));
+        mocks.getAuthSettings.mockResolvedValue({
+            ...settings,
+            systemChannels: channels.map((channel) => ({ ...channel, models: [model], advancedConfig })),
+            logicalModels: [{ ...settings.logicalModels[0], id: model, bindings }],
+        });
+        mocks.fetchInternalApi.mockResolvedValue(json({ id: "upstream-h3", status: "queued" }));
+        const images = await Promise.all(
+            ["red", "green", "blue", "white"].map((background) =>
+                sharp({ create: { width: 8, height: 8, channels: 3, background } })
+                    .png()
+                    .toBuffer(),
+            ),
+        );
+        const references = images.map((bytes, index) => ({ type: "image", url: `data:image/png;base64,${bytes.toString("base64")}`, role: index === 3 ? "first_frame" : "reference" }));
+        const response = await POST(request({ model }, references, { surface: "canvas" }));
+        expect(response.status).toBe(200);
+        expect(mocks.fetchInternalApi).toHaveBeenCalledTimes(1);
+        const [url, init] = mocks.fetchInternalApi.mock.calls[0];
+        expect(url).toContain("/api/ai/system/two/videos");
+        const files = (init.body as FormData).getAll("input_reference") as File[];
+        expect(await Promise.all(files.map(async (file) => Buffer.from(await file.arrayBuffer())))).toEqual([images[3], images[0], images[1], images[2]]);
     });
 
     it("builds an OpenAI video multipart request and uses its image-to-video path", async () => {

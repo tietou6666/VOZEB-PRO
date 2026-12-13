@@ -3,9 +3,18 @@ import { describe, expect, it } from "vitest";
 import type { ReferenceImage } from "@/types/image";
 
 import type { CanvasNodeMetadata, CanvasVideoFrameSelection } from "../types";
-import { canvasVideoFrameSelectionPatch, canvasVideoReferenceMetadata, canvasVideoReferenceModePatch, resolveCanvasVideoGenerationReferences, restoreCanvasVideoGenerationReferences } from "./canvas-video-references";
+import { canvasVideoFrameSelectionPatch, canvasVideoImageCount, canvasVideoReferenceMetadata, canvasVideoReferenceModePatch, resolveCanvasVideoGenerationReferences, restoreCanvasVideoGenerationReferences } from "./canvas-video-references";
 
 describe("Canvas video references", () => {
+    it("counts selected images once, including saved frames and excluding non-image mentions", () => {
+        const metadata = { videoReferenceMode: "first_frame" as const, videoFirstFrame: frameSelection("one", "one.png") };
+        const images = ["one", "two", "three"].map((nodeId) => ({ nodeId, title: nodeId, type: "image" as const }));
+        expect(canvasVideoImageCount(metadata, images)).toBe(3);
+        expect(canvasVideoImageCount(metadata, images, "@[node:one] @[node:one] @[node:two] @[node:video]")).toBe(2);
+        expect(canvasVideoImageCount(metadata, images, "@[node:two]")).toBe(2);
+        expect(canvasVideoImageCount(undefined, images, "@[node:video]")).toBe(0);
+    });
+
     it("clears frame roles when switching to a less specific reference mode", () => {
         expect(canvasVideoReferenceModePatch("reference")).toEqual({ videoReferenceMode: "reference", videoFirstFrame: undefined, videoLastFrame: undefined });
         expect(canvasVideoReferenceModePatch("first_frame")).toEqual({ videoReferenceMode: "first_frame", videoLastFrame: undefined });

@@ -4,13 +4,15 @@ import { useCallback, useMemo, useRef } from "react";
 
 import { nanoid } from "nanoid";
 import { buildNodeGenerationInputs, type NodeGenerationInput } from "../components/canvas-node-generation";
-import { CanvasNodeType, type CanvasNodeData, type ConnectionHandle } from "../types";
+import { CanvasNodeType, isCanvasImageNodeType, type CanvasNodeData, type ConnectionHandle } from "../types";
 import { useCanvasLocalAgentBridge } from "../use-canvas-local-agent-bridge";
 import { applyCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "../utils/canvas-agent-ops";
 import { createCanvasResourceReferenceIndex, type CanvasResourceReferenceIndex } from "../utils/canvas-resource-references";
+import { canvasVideoImageLimit } from "../utils/canvas-model-capabilities";
+import { canvasVideoImageCount } from "../utils/canvas-video-references";
 
 import { PendingConnectionCreate, type CanvasCreatableNodeType, createCanvasNode } from "./canvas-page-elements";
-import { getGenerationCount, normalizeConnection } from "./canvas-page-utils";
+import { buildGenerationConfig, getGenerationCount, normalizeConnection } from "./canvas-page-utils";
 
 import type { CanvasPageState } from "./use-canvas-page-state";
 
@@ -106,11 +108,24 @@ export function useCanvasInteractionCore({ state }: { state: CanvasPageState }) 
             const { fromNodeId, toNodeId } = connection;
             const exists = connectionsRef.current.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId);
             if (!exists) {
-                setConnections((prev) => [...prev, { id: `conn-${Date.now()}`, fromNodeId, toNodeId }]);
+                const edge = { id: nanoid(), fromNodeId, toNodeId };
+                const source = nodesRef.current.find((node) => node.id === fromNodeId);
+                const target = nodesRef.current.find((node) => node.id === toNodeId);
+                const videoTarget = target?.type === CanvasNodeType.Video || (target?.type === CanvasNodeType.Config && target.metadata?.generationMode === "video");
+                if (videoTarget && isCanvasImageNodeType(source?.type) && source?.metadata?.content) {
+                    const config = buildGenerationConfig(effectiveConfig, target, "video");
+                    const inputs = buildNodeGenerationInputs(toNodeId, nodesRef.current, [...connectionsRef.current, edge]);
+                    const limit = canvasVideoImageLimit(config, canvasVideoImageCount(target.metadata, inputs));
+                    if (limit?.error) {
+                        message.warning(`${limit.name} 最多支持 ${limit.limit} 张参考图，请先断开其他图片的连线。`);
+                        return;
+                    }
+                }
+                setConnections((prev) => [...prev, edge]);
             }
             setContextMenu(null);
         },
-        [message],
+        [effectiveConfig, message],
     );
 
     const createConnectedNode = useCallback(

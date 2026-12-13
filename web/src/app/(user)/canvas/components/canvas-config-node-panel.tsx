@@ -16,7 +16,8 @@ import { CanvasCameraControl } from "./canvas-camera-control";
 import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata } from "../types";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
 import { buildCanvasNodeConfig, canvasAudioConfigPatch, canvasVideoConfigPatch, resolveCanvasGenerationModel } from "../utils/canvas-node-config";
-import { canvasModelConfigPatch } from "../utils/canvas-model-capabilities";
+import { canvasModelConfigPatch, canvasVideoImageLimit } from "../utils/canvas-model-capabilities";
+import { canvasVideoImageCount } from "../utils/canvas-video-references";
 
 type CanvasConfigNodePanelProps = {
     node: CanvasNodeData;
@@ -52,7 +53,8 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, reference
     const inputTotal = inputSummary.textCount + inputSummary.imageCount + inputSummary.videoCount + inputSummary.audioCount;
     const hasAnyInput = Boolean(inputSummary.textCount || inputSummary.imageCount || inputSummary.videoCount || inputSummary.audioCount);
     const hasComposerContent = Boolean((node.metadata?.composerContent ?? node.metadata?.prompt ?? "").trim());
-    const canGenerate = hasComposerContent || (mode === "audio" ? inputSummary.textCount > 0 : hasAnyInput);
+    const imageLimit = mode === "video" ? canvasVideoImageLimit(config, canvasVideoImageCount(node.metadata, references)) : undefined;
+    const canGenerate = !imageLimit?.error && (hasComposerContent || (mode === "audio" ? inputSummary.textCount > 0 : hasAnyInput));
     const modeLabel = generationModeLabel(mode);
     const setDetails = (nextOpen: boolean) => {
         setDetailsOpen(nextOpen);
@@ -78,8 +80,8 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, reference
                     </span>
                     <div className="min-w-0">
                         <div className="truncate text-[13px] font-semibold tracking-[0.01em]">生成配置</div>
-                        <div className="mt-0.5 truncate text-[10px]" style={{ color: theme.node.faint }}>
-                            {isRunning ? "正在处理当前输入" : canGenerate ? `${inputTotal ? `${inputTotal} 项` : "提示词"} · 就绪` : "连接素材或输入提示词"}
+                        <div role="status" title={imageLimit?.error || undefined} className="mt-0.5 truncate text-[10px]" style={{ color: imageLimit?.error ? theme.node.danger : theme.node.muted }}>
+                            {isRunning ? "正在处理当前输入" : imageLimit?.summary || (canGenerate ? `${inputTotal ? `${inputTotal} 项` : "提示词"} · 就绪` : "连接素材或输入提示词")}
                         </div>
                     </div>
                 </div>

@@ -10,6 +10,11 @@ export type VideoGenerationReference = {
     role?: VideoReferenceRole;
 };
 
+export function videoReferenceLimitMessage(model: string, count: number, limit?: number) {
+    if (!limit || count <= limit) return "";
+    return `${model} 最多支持 ${limit} 张参考图，已选 ${count} 张，请移除 ${count - limit} 张。`;
+}
+
 export function normalizeVideoReferenceRole(value: unknown): VideoReferenceRole | undefined {
     return typeof value === "string" && videoReferenceRoles.includes(value.trim() as VideoReferenceRole) ? (value.trim() as VideoReferenceRole) : undefined;
 }

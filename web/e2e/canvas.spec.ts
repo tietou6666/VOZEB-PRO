@@ -4,7 +4,7 @@ import { expect, test, type APIRequestContext, type Locator, type Page } from "@
 import sharp from "sharp";
 
 import { createCanvasProject, deleteCanvasProject, expectCanvasSaved, expectNoHorizontalOverflow, node, readCanvasProject } from "./canvas-e2e-helpers";
-import { E2E_PROTOCOL_ORIGIN, pollTask } from "./support";
+import { E2E_PROTOCOL_ORIGIN, pollTask, setCanvasVideoLimit } from "./support";
 
 test.describe.configure({ mode: "serial" });
 
@@ -1381,3 +1381,75 @@ async function dragSelectionBox(page: Page, nodes: Locator) {
 async function expectSelectedNodeCount(page: Page, count: number) {
     await expect.poll(() => page.locator("[data-node-id] > div").evaluateAll((elements) => elements.filter((element) => getComputedStyle(element).borderColor === "rgb(47, 128, 255)").length)).toBe(count);
 }
+
+test("MiniMax-H3 blocks a fifth Canvas link, model-switch overflow and excess Agent images", async ({ page, request }) => {
+    const images = Array.from({ length: 5 }, (_, index) => node(`ref-${index}`, "image", 80, 60 + index * 125, 100, 100, { content: `/logo.svg?image=${index}`, serverUrl: `/logo.svg?image=${index}` }));
+    const videoReferences = images.map(({ id }) => ({ id, type: "image", name: id, mimeType: "image/png", role: "reference", source: `/logo.svg?image=${id}` }));
+    const project = await createCanvasProject(request, {
+        title: "MiniMax-H3 参考图上限",
+        viewport: { x: 0, y: 0, k: 1 },
+        nodes: [
+            ...images,
+            node("video", "video", 370, 110, 300, 180, { promptDraft: "让画面动起来", model: "MiniMax-H3" }),
+            node("existing", "video", 780, 110, 300, 180, { promptDraft: "镜头拉远", model: "e2e-video" }),
+            node("failed", "video", 390, 425, 300, 180, { prompt: "沿用原图", model: "MiniMax-H3", status: "error", errorDetails: "E2E 视频失败", videoReferences }),
+        ],
+        connections: [...images.slice(0, 4).map(({ id }) => ({ id: `${id}-video`, fromNodeId: id, toNodeId: "video" })), ...images.map(({ id }) => ({ id: `${id}-existing`, fromNodeId: id, toNodeId: "existing" }))],
+    });
+    try {
+        await setCanvasVideoLimit(request, 4);
+        await page.goto(`/canvas/${project.id}`, { waitUntil: "domcontentloaded" });
+        const panel = page.getByLabel("Canvas Agent 对话面板");
+        await panel.getByRole("button", { name: "选择生成模型" }).click();
+        await page.getByRole("tab", { name: /^视频/ }).click();
+        await page.getByRole("button", { name: "MiniMax-H3", exact: true }).click();
+        await panel.getByRole("button", { name: "已选择 1 个模型" }).click();
+        const prompt = panel.getByPlaceholder("描述你想让 Agent 如何操作画布");
+        for (const { id } of images) {
+            await prompt.fill(`${await prompt.inputValue()}@`);
+            const item = page.getByTestId("canvas-agent-mention-picker").getByRole("button", { name: `引用${id}` });
+            await expect(item).toBeVisible();
+            await item.click();
+        }
+        await expect(page.getByText("MiniMax-H3 最多支持 4 张参考图，已选 4 张，请先移除其他图片。")).toBeVisible();
+        await expect(panel.getByText("参考图 4/4 张")).toBeVisible();
+        await expect(panel.getByRole("button", { name: /^移除参考素材/ })).toHaveCount(4);
+        await expect(page.getByTestId("canvas-agent-mention-picker")).toBeHidden();
+        await expect(prompt).toHaveValue("@图片1 @图片2 @图片3 @图片4 ");
+        await panel.getByRole("button", { name: "移除参考素材：ref-0" }).click();
+        await expect(panel.getByText("参考图 3/4 张")).toBeVisible();
+        const chooser = page.waitForEvent("filechooser");
+        await panel.getByRole("button", { name: "继续添加参考素材" }).click();
+        const buffer = await sharp({ create: { width: 32, height: 32, channels: 3, background: "blue" } })
+            .png()
+            .toBuffer();
+        await (await chooser).setFiles(["a.png", "b.png"].map((name) => ({ name, mimeType: "image/png", buffer })));
+        await expect(page.getByText(/本次最多还能添加 1 张/)).toBeVisible();
+        await page.getByRole("button", { name: "收起 Agent 面板" }).click();
+
+        const retry = page.locator('[data-node-id="failed"]').getByRole("button", { name: "重试", exact: true });
+        await retry.click();
+        await expect(page.getByText("MiniMax-H3 最多支持 4 张参考图，已选 5 张，请移除 1 张。")).toBeVisible();
+        await expect(retry).toBeEnabled();
+        const video = page.locator('[data-node-id="video"]');
+        await dragConnection(page, page.locator('.node-element[data-node-id="ref-4"]'), video);
+        await expect(page.getByText("MiniMax-H3 最多支持 4 张参考图，请先断开其他图片的连线。")).toBeVisible();
+        await expect(page.locator("[data-connection-id]")).toHaveCount(9);
+        await video.click({ position: { x: 40, y: 40 } });
+        await expect(video.getByText("参考图 4/4 张")).toBeVisible();
+        await expect(video.getByRole("button", { name: "生成", exact: true })).toBeEnabled();
+        const existing = page.locator('[data-node-id="existing"]');
+        await existing.click({ position: { x: 40, y: 40 } });
+        await existing.locator(".canvas-composer-model-picker").click();
+        await page.getByRole("option", { name: "MiniMax-H3" }).click();
+        await expect(existing.getByText("MiniMax-H3 最多支持 4 张参考图，已选 5 张，请移除 1 张。")).toBeVisible();
+        await expect(existing.getByRole("button", { name: "生成", exact: true })).toBeDisabled();
+        await existing.getByRole("button", { name: "放大提示词输入" }).click();
+        const dialog = page.getByRole("dialog", { name: "编辑提示词" });
+        await expect(dialog.getByRole("button", { name: "生成", exact: true })).toBeDisabled();
+    } finally {
+        await page.goto("/canvas", { waitUntil: "domcontentloaded" });
+        await setCanvasVideoLimit(request);
+        await deleteCanvasProject(request, project.id);
+    }
+});

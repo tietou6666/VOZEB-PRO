@@ -204,6 +204,32 @@ describe("active protocols through persisted admin settings and the system proxy
         expect(Buffer.from(await (reference as File).arrayBuffer())).toEqual(Buffer.from(PNG_DATA_URL.split(",")[1], "base64"));
     });
 
+    it("sends distinct MiniMax-H3 images in selection order through the New API proxy", async () => {
+        const definition = VIDEO_PROTOCOLS.find((item) => item.id === "newapi")!;
+        const model = "MiniMax-H3";
+        const operation = protocolOperation(definition, "video", model);
+        const channel = await configureProxyChannel(definition, "video", model, protocolAdvancedConfig(definition.id, operation, model));
+        const urls = [PNG_DATA_URL, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="];
+        const created = await createUpstream(
+            "proxy-user",
+            INTERNAL_ORIGIN,
+            "",
+            channel.config,
+            "animate both images",
+            videoParameters(),
+            urls.map((url) => ({ type: "image", url })),
+            MULTIPLIERS,
+            "multi-image-minimax-h3",
+        );
+        await expectVideoResult(channel, created);
+        expectProxyRequests(channel, operation.createPath, model, true, operation.queryPath, created.id);
+        const submission = fixture.requests.find((request) => request.method === "POST")!;
+        const form = await new Response(new Uint8Array(submission.body), { headers: { "Content-Type": submission.contentType } }).formData();
+        const files = form.getAll("input_reference") as File[];
+        expect(files).toHaveLength(2);
+        for (const [index, file] of files.entries()) expect(Buffer.from(await file.arrayBuffer())).toEqual(Buffer.from(urls[index].split(",")[1], "base64"));
+    });
+
     it.each(AUDIO_PROTOCOLS)("persists and routes $id audio requests and returned media", async (definition) => {
         const model = protocolModel(definition, "audio");
         const operation = protocolOperation(definition, "audio", model);

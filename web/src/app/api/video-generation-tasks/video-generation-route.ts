@@ -29,8 +29,8 @@ import { systemAiBillingHeaders } from "@/lib/server/system-ai-billing";
 import { maintenanceWorkerContextHeaders, requestRuntimeCredential } from "@/lib/server/maintenance-auth";
 import { resolvePublicRequestOrigin } from "@/lib/server/public-request-origin";
 import { writeVideoGenerationLog } from "@/lib/server/video-task-log";
-import { buildOpenAiVideoFormData } from "./video-task-openai";
-import { normalizeVideoGenerationReferences, regularVideoReferences, videoFrameReferences, type VideoGenerationReference } from "@/lib/video-reference-contract";
+import { buildOpenAiVideoFormData, isNewApiMiniMaxH3 } from "./video-task-openai";
+import { normalizeVideoGenerationReferences, regularVideoReferences, videoFrameReferences, videoReferenceLimitMessage, type VideoGenerationReference } from "@/lib/video-reference-contract";
 import { assertYumengVideoReferences, buildYumengVideoRequest } from "@/lib/yumeng-model-center";
 import { normalizeVideoProviderImageReferences } from "@/lib/server/video-reference-image";
 
@@ -70,19 +70,26 @@ export async function POST(request: Request) {
         settings.generationConcurrency.video,
         async () => {
             const requestedModel = typeof body.config?.model === "string" && body.config.model.trim() ? body.config.model : settings.defaultModels.videoModel;
-            const channels = resolveLogicalModelCandidates(settings, "video", requestedModel).map(toSystemGenerationChannel);
+            const candidates = resolveLogicalModelCandidates(settings, "video", requestedModel).map(toSystemGenerationChannel);
             const prompt = String(body.prompt || "").trim();
-            if (!channels.length || !prompt) return NextResponse.json({ error: "视频任务参数不完整或渠道不支持" }, { status: 400 });
+            if (!candidates.length || !prompt) return NextResponse.json({ error: "视频任务参数不完整或渠道不支持" }, { status: 400 });
             const publicOrigin = requestPublicOrigin(request);
             let references: VideoGenerationReference[];
             try {
-                references = await Promise.all(normalizeVideoGenerationReferences(body.references).map((reference) => signProviderReference(reference, user, publicOrigin)));
+                references = normalizeVideoGenerationReferences(body.references);
             } catch (error) {
                 return NextResponse.json({ error: error instanceof Error ? error.message : "视频参考素材不正确" }, { status: 400 });
+            }
+            const imageCount = references.filter((reference) => reference.type === "image").length;
+            const channels = candidates.filter((channel) => imageCount <= videoImageLimit(channel));
+            if (!channels.length) {
+                const limit = Math.max(...candidates.map(videoImageLimit));
+                return NextResponse.json({ error: videoReferenceLimitMessage(generationModelId(candidates[0]), imageCount, limit) }, { status: 400 });
             }
             const origin = resolveInternalOrigin(new URL(request.url).origin);
             const cookie = requestRuntimeCredential(request, user.id);
             try {
+                references = await Promise.all(references.map((reference) => signProviderReference(reference, user, publicOrigin)));
                 references = await normalizeVideoProviderImageReferences({ references, userId: user.id, internalOrigin: origin, publicOrigin });
             } catch (error) {
                 return NextResponse.json({ error: error instanceof Error ? error.message : "视频参考素材转换失败" }, { status: 400 });
@@ -110,7 +117,6 @@ export async function POST(request: Request) {
                 try {
                     assertCapabilityConstraints(channel.capabilityProfile, {
                         capability: "video",
-                        referenceCount: references.filter((reference) => reference.type === "image").length,
                         durationSeconds: requestedParameters.videoSeconds === -1 ? undefined : requestedParameters.videoSeconds,
                         aspectRatio: requestedParameters.size,
                         resolution: requestedParameters.vquality,
@@ -323,7 +329,7 @@ export async function createUpstream(
         ...(lastFrameUrl ? { last_frame: lastFrameUrl, last_frame_url: lastFrameUrl } : {}),
     };
     const globalPreset = globalAiOpcVideoPreset(channel.advancedConfig, channel.model);
-    const multipart = channel.advancedConfig?.requestTemplate?.trim().toLowerCase().startsWith("multipart/form-data") === true;
+    const multipart = isMultipartVideo(channel);
     const payload = multipart
         ? undefined
         : channel.advancedConfig?.protocol === "vozeb-recommended"
@@ -387,7 +393,7 @@ export async function createUpstream(
               ratio: values.size?.includes(":") ? values.ratio : undefined,
               width: dimensions.width,
               height: dimensions.height,
-              imageUrls: firstFrameUrl ? [firstFrameUrl] : images,
+              imageUrls: firstFrameUrl ? unique([firstFrameUrl, ...images]) : images,
               origin,
               cookie,
           })
@@ -517,6 +523,15 @@ async function createGeminiVideoUpstream(input: {
 function globalAiOpcVideoPreset(config: NonNullable<ReturnType<typeof toSystemGenerationChannel>>["advancedConfig"], model: string) {
     const preset = resolveGlobalAiOpcPreset(config, model);
     return preset?.capability === "video" ? preset : undefined;
+}
+
+function isMultipartVideo(channel: ReturnType<typeof toSystemGenerationChannel>) {
+    return channel.advancedConfig?.requestTemplate?.trim().toLowerCase().startsWith("multipart/form-data") === true;
+}
+
+function videoImageLimit(channel: ReturnType<typeof toSystemGenerationChannel>) {
+    if (isMultipartVideo(channel) && !isNewApiMiniMaxH3(channel.model, channel.advancedConfig?.protocol)) return 1;
+    return channel.capabilityProfile?.maxReferenceImages || Number.POSITIVE_INFINITY;
 }
 
 function isGeminiVideoChannel(channel: NonNullable<ReturnType<typeof toSystemGenerationChannel>>) {

@@ -185,6 +185,7 @@ function publicCapabilityProfile(profile: AuthSettings["logicalModels"][number][
         durationSeconds: profile.durationSeconds?.slice(),
         minDurationSeconds: profile.minDurationSeconds,
         maxDurationSeconds: profile.maxDurationSeconds,
+        maxReferenceImages: profile.maxReferenceImages,
         maxBatchSize: profile.maxBatchSize,
     };
     return Object.values(result).some((value) => value !== undefined && (!Array.isArray(value) || value.length)) ? result : undefined;

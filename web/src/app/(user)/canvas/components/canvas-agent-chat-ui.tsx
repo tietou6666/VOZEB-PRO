@@ -292,7 +292,7 @@ export function AgentChatComposer({
     onAddFiles?: (files: FileList | File[] | null) => void | Promise<void>;
     onRemoveAttachment?: (id: string) => void;
     onRetryAttachment?: (id: string) => void;
-    onSelectReference?: (id: string) => void;
+    onSelectReference?: (id: string) => void | false;
     onRemoveReference?: (id: string) => void;
     beforeInput?: ReactNode;
     left?: ReactNode;
@@ -330,8 +330,8 @@ export function AgentChatComposer({
         const nextReferenceIds = selectedReferenceIds.includes(asset.id) ? selectedReferenceIds : [...selectedReferenceIds, asset.id];
         const alias = canvasAgentReferenceAliases(mentionAssets, nextReferenceIds).get(asset.id);
         if (!alias) return;
-        const result = replaceCanvasAgentMention(prompt, caretRef.current, alias);
-        onSelectReference?.(asset.id);
+        const accepted = onSelectReference?.(asset.id) !== false;
+        const result = replaceCanvasAgentMention(prompt, caretRef.current, accepted ? alias : "");
         onPromptChange(result.value);
         setMentionQuery(null);
         focusComposerAt(result.cursor);
