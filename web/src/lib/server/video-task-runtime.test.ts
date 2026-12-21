@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth/store", () => ({ refundUserPoints: mocks.refund }));
 vi.mock("@/lib/globalaiopc-catalog", () => ({ resolveGlobalAiOpcPreset: vi.fn(() => undefined) }));
-vi.mock("@/lib/server/internal-origin", () => ({ fetchInternalApi: mocks.fetchInternalApi }));
+vi.mock("@/lib/server/internal-origin", () => ({ fetchInternalApi: mocks.fetchInternalApi, isInternalApiBaseUrl: (baseUrl: string) => baseUrl.trim().startsWith("/") }));
 vi.mock("@/lib/server/creative-runtime-service", () => ({ registerGenerationTaskAssetsForUser: mocks.register }));
 vi.mock("@/lib/server/video-result-normalizer", () => ({ normalizeVideoResult: mocks.normalize }));
 vi.mock("@/lib/server/video-task-log", () => ({ writeVideoGenerationLog: mocks.writeLog }));
@@ -30,7 +30,7 @@ vi.mock("@/lib/server/video-task-store", () => ({
 }));
 vi.mock("@/lib/server/generation-media-authorization", () => ({ generationMediaProxyHeaders: vi.fn(() => ({ "x-media-auth": "signed" })) }));
 
-import { queryVideoTaskUpstream, refreshVideoTaskFromUpstream } from "./video-task-runtime";
+import { persistVideoTaskResult, queryVideoTaskUpstream, refreshVideoTaskFromUpstream } from "./video-task-runtime";
 import type { VideoTask } from "./video-task-store";
 import { createProtocolFixtureServer } from "../../../scripts/protocol-fixture-server.mjs";
 
@@ -60,6 +60,77 @@ describe("video task upstream reconciliation", () => {
         expect(headers.get("authorization")).toBe(`Bearer ${token}`);
         expect(headers.get("x-vozeb-pro-worker-user-id")).toBe(task.userId);
         expect(headers.has("cookie")).toBe(false);
+    });
+
+    it("authorizes an internal system video download when the worker persists the completed result", async () => {
+        const token = "worker-token-used-to-persist-completed-video";
+        vi.stubEnv("VOZEB_PRO_MAINTENANCE_TOKEN", `${token}-maintenance`);
+        vi.stubEnv("VOZEB_PRO_WORKER_TOKEN", token);
+        const task = videoTask({
+            config: {
+                ...videoTask().config,
+                model: "MiniMax-H3",
+                logicalModel: "video-primary",
+                advancedConfig: { protocol: "newapi", createPath: "/videos", queryPath: "/videos/:task_id", statusField: "status", resultField: "video_url" } as NonNullable<VideoTask["config"]["advancedConfig"]>,
+            },
+        });
+        const completed = { ...task, status: "success" as const, result: { url: "/api/reference-assets/result.mp4", mimeType: "video/mp4", durationMs: 5_000 } };
+        const resultUrl = `/v1/videos/${task.upstream.id}/content`;
+        mocks.get.mockResolvedValue(task);
+        mocks.complete.mockResolvedValue(completed);
+
+        await expect(persistVideoTaskResult(task, resultUrl, "http://localhost", "", task.userId)).resolves.toEqual(completed);
+
+        const input = mocks.normalize.mock.calls[0]?.[0] as { url: string; internalHeaders?: HeadersInit };
+        const headers = new Headers(input.internalHeaders);
+        expect(input.url).toBe(`${task.config.baseUrl}${resultUrl}`);
+        expect(headers.get("authorization")).toBe(`Bearer ${token}`);
+        expect(headers.get("x-vozeb-pro-worker-user-id")).toBe(task.userId);
+        expect(headers.get("x-vozeb-pro-logical-model")).toBe("video-primary");
+        expect(headers.get("x-vozeb-pro-upstream-model")).toBe("MiniMax-H3");
+        expect(headers.has("cookie")).toBe(false);
+        expect(mocks.complete).toHaveBeenCalledWith(task.id, completed.result);
+        expect(mocks.register).toHaveBeenCalledWith(task.userId, expect.objectContaining({ taskId: task.id, assets: [expect.objectContaining({ type: "video", url: completed.result.url })] }));
+    });
+
+    it("authorizes an internal system video download during browser polling without moving the session cookie into model headers", async () => {
+        const task = videoTask({ config: { ...videoTask().config, model: "MiniMax-H3" } });
+        const resultUrl = `/v1/videos/${task.upstream.id}/content`;
+        mocks.get.mockResolvedValue(task);
+        mocks.complete.mockResolvedValue({ ...task, status: "success", result: { url: "/api/reference-assets/result.mp4", mimeType: "video/mp4" } });
+
+        await persistVideoTaskResult(task, resultUrl, "http://localhost", "session=test");
+
+        const input = mocks.normalize.mock.calls[0]?.[0] as { url: string; cookie?: string; internalHeaders?: HeadersInit };
+        const headers = new Headers(input.internalHeaders);
+        expect(input.url).toBe(`${task.config.baseUrl}${resultUrl}`);
+        expect(input.cookie).toBe("session=test");
+        expect(headers.get("x-vozeb-pro-logical-model")).toBe("MiniMax-H3");
+        expect(headers.get("x-vozeb-pro-upstream-model")).toBe("MiniMax-H3");
+        expect(headers.has("authorization")).toBe(false);
+        expect(headers.has("cookie")).toBe(false);
+    });
+
+    it("does not send system model identity headers when persisting media from an external provider", async () => {
+        const task = videoTask({
+            config: {
+                ...videoTask().config,
+                channelId: undefined,
+                apiSource: "system",
+                baseUrl: "https://provider.example/v1",
+                model: "external-model",
+            },
+        });
+        mocks.get.mockResolvedValue(task);
+        mocks.complete.mockResolvedValue({ ...task, status: "success", result: { url: "/api/reference-assets/result.mp4", mimeType: "video/mp4" } });
+
+        await persistVideoTaskResult(task, "https://cdn.example/video.mp4", "http://localhost", "");
+
+        const input = mocks.normalize.mock.calls[0]?.[0] as { url: string; internalHeaders?: HeadersInit };
+        const headers = new Headers(input.internalHeaders);
+        expect(input.url).toContain("https://provider.example/v1/_media?url=");
+        expect(headers.has("x-vozeb-pro-logical-model")).toBe(false);
+        expect(headers.has("x-vozeb-pro-upstream-model")).toBe(false);
     });
 
     it("recovers a locally timed-out task after the provider later returns a video", async () => {
